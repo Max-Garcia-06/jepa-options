@@ -1,4 +1,3 @@
-import hashlib
 import json
 import shutil
 import subprocess
@@ -50,26 +49,6 @@ def test_val_cost_sensitivity_populated(out):
     assert set(sens["strategies"]) == {"S1", "S2", "S3"}
     for s in ("S1", "S2", "S3"):
         assert {"g2", "g3"} <= set(sens["strategies"][s])
-
-
-def test_cost_sens_stage_writes_file_and_leaves_val_gate(out, tmp_path):
-    d = tmp_path / "cs"
-    shutil.copytree(out, d)
-    gate = d / "val_gate.json"
-    before = hashlib.sha256(gate.read_bytes()).hexdigest()
-    run("cost-sens", d)
-    assert hashlib.sha256(gate.read_bytes()).hexdigest() == before
-    cs = json.loads((d / "cost_sensitivity.json").read_text())
-    assert cs["cost"] == 2.0 and cs["report_only"] is True and "meta" in cs
-    assert set(cs["strategies"]) == {"S1", "S2", "S3"}
-    for s in cs["strategies"].values():
-        assert {"g2", "g3"} <= set(s)
-    assert cs["strategies"] == json.loads(gate.read_text())["cost_sensitivity"]["strategies"]
-    assert (d / "cost_sensitivity.md").exists()
-
-
-def test_cost_sens_stage_requires_val_gate(tmp_path):
-    assert run("cost-sens", tmp_path, check=False).returncode != 0
 
 
 def _forced_copy(out, tmp_path, name="copy"):

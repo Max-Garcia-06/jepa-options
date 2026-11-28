@@ -1,6 +1,6 @@
 """Round-1 staged pipeline: fetch -> pretrain -> val -> test (test runs once, locked).
 
-uv run scripts/run_round1.py --stage {fetch,pretrain,val,cost-sens,test} [--feature-set core|extended]
+uv run scripts/run_round1.py --stage {fetch,pretrain,val,test} [--feature-set core|extended]
                              [--cost 1.0] [--smoke] [--out DIR]
 """
 
@@ -144,33 +144,6 @@ def stage_val(args, out: Path) -> None:
     print({s: res[s]["eligible_for_test"] for s in STRATEGIES})
 
 
-def stage_cost_sens(args, out: Path) -> None:
-    """Report-only cost sensitivity from a finished val run; never touches val_gate.json.
-
-    Refits train->val exactly as stage_val did (same encoders and params.json, base-cost
-    predictions); only the strategy P&L is re-priced at COST_SENS.
-    """
-    gate = out / "val_gate.json"
-    if not gate.exists():
-        raise RuntimeError(f"{gate} missing; run --stage val first")
-    m = json.loads(gate.read_text()).get("meta", {})
-    for key, now in (("feature_set", args.feature_set), ("cost", args.cost), ("smoke", args.smoke)):
-        if m.get(key) != now:
-            raise RuntimeError(f"cost-sens settings differ from val run: {key} was "
-                               f"{m.get(key)!r}, now {now!r}")
-    verify_inputs(m.get("input_sha256"), data_dir(args), out)
-    params = json.loads((out / "params.json").read_text())
-    ctx = make_ctx(args, out, data_end=m["data_end"])
-    encs = load_encoders(ctx, out)
-    train, val = ctx.splits["train"], ctx.splits["val"]
-    preds = fit_predict(ctx, encs, params, train, val)  # base-cost predictions, as in val
-    sens = gates(ctx, STRATEGIES, preds, params, val, "val", STRESS_VAL, COST_SENS, train,
-                 with_g1=False)
-    res = {"cost": COST_SENS, "report_only": True, "strategies": sens,
-           "meta": _info(args, ctx, out)}
-    write_report(res, out / "cost_sensitivity.json")
-
-
 def _run_test(args, out: Path, ctx: Ctx, encs: list) -> None:
     val_gate = json.loads((out / "val_gate.json").read_text())
     eligible = [s for s in STRATEGIES if val_gate[s]["eligible_for_test"]]
@@ -202,7 +175,7 @@ def stage_test(args, out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, choices=["fetch", "pretrain", "val", "cost-sens", "test"])
+    ap.add_argument("--stage", required=True, choices=["fetch", "pretrain", "val", "test"])
     ap.add_argument("--feature-set", default="core", choices=sorted(config.FEATURE_SETS))
     ap.add_argument("--cost", type=float, default=COST_VOLPT)
     ap.add_argument("--smoke", action="store_true")
@@ -217,7 +190,7 @@ def main() -> None:
         ap.error("--smoke must not write under outputs/r01; use a separate --out")
     out.mkdir(parents=True, exist_ok=True)
     {"fetch": stage_fetch, "pretrain": stage_pretrain, "val": stage_val,
-     "cost-sens": stage_cost_sens, "test": stage_test}[args.stage](args, out)
+     "test": stage_test}[args.stage](args, out)
 
 
 if __name__ == "__main__":
