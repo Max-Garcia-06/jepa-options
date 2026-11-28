@@ -167,3 +167,19 @@ def test_select_s3_custom_grids(mkt):
     p = _near_constant_p(mkt)
     tau, h = select_s3(p, spx, vix, 1.0, tau_grid=(0.05,), h_grid=(0.25,))
     assert (tau, h) == (0.05, 0.25)
+
+
+def test_select_s3_default_grid_is_round1_literal(mkt, monkeypatch):
+    """Default grid is exactly taus (.10,.15,.20,.30,.40) x h (.1,.2,.3): unique best is (.40,.3)."""
+    import volj.strategies as st
+    spx, vix = mkt
+    p = pd.Series(0.5, index=spx.index)
+    seen = []
+
+    def fake_pnl(p_, tau, h, *a):
+        seen.append((tau, h))
+        return pd.Series(0.0, index=p_.index)
+    monkeypatch.setattr(st, "s3_pnl", fake_pnl)
+    monkeypatch.setattr(st, "sharpe", lambda pnl: 1.0 if seen[-1] == (0.40, 0.3) else 0.0)
+    assert st.select_s3(p, spx, vix, 1.0) == (0.40, 0.3)
+    assert seen == [(t, h) for t in (0.10, 0.15, 0.20, 0.30, 0.40) for h in (0.1, 0.2, 0.3)]

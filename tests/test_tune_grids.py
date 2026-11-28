@@ -14,9 +14,24 @@ def smoke():
     return ctx, encs
 
 
+# Captured with the pre-change code at commit a9c61f0 on this same smoke ctx/encoders.
+ROUND1_TUNE_GOLDEN = {
+    "inner_crash_threshold": -0.016819780149312256,
+    "probe": {
+        "jepa0": {"ridge": 1000.0, "logit": 0.001},
+        "jepa1": {"ridge": 31.622776601683793, "logit": 0.001},
+        "pca": {"ridge": 316.22776601683796, "logit": 0.001},
+        "lastday": {"ridge": 1000.0, "logit": 0.001},
+    },
+    "s3": {"jepa": {"tau": 0.2, "h": 0.1}, "pca": {"tau": 0.15, "h": 0.1},
+           "lastday": {"tau": 0.15, "h": 0.1}},
+}
+
+
 def test_tune_defaults_reproduce_round1(smoke):
     ctx, encs = smoke
-    assert tune(ctx, encs) == tune(ctx, encs, RIDGE_ALPHAS, LOGIT_CS, None)
+    assert tune(ctx, encs) == ROUND1_TUNE_GOLDEN
+    assert tune(ctx, encs, RIDGE_ALPHAS, LOGIT_CS, None) == ROUND1_TUNE_GOLDEN
 
 
 def test_tune_custom_grids_and_quantiles(smoke):
