@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = [
     "volj/embed.py", "volj/controls.py", "volj/probes.py",
     "volj/strategies.py", "volj/gate.py", "volj/pipeline.py", "volj/alpaca_check.py",
+    "volj/r02.py",
     "scripts/run_round1.py",
 ]
 
