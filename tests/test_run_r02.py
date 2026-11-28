@@ -243,3 +243,27 @@ def test_alpaca_lock_dir_accepted_and_default(tmp_path, monkeypatch):
                            "--lock-dir", str(tmp_path)])
     with pytest.raises(RuntimeError, match="outputs/r01/core/test_look.lock"):
         alpaca_check.main(["--weights-file", str(tmp_path / "w.parquet")])
+
+
+@pytest.mark.parametrize("stage", ["freeze", "test"])
+def test_nonsmoke_refuses_unpinned_out(tmp_path, stage):
+    out = tmp_path / "elsewhere"
+    with pytest.raises(RuntimeError, match="outputs/r02"):
+        r02s.main(["--stage", stage, "--out", str(out)])
+    assert not out.exists()
+    assert not (ROOT / "outputs" / "r02").exists()
+
+
+def test_alpaca_skips_when_raw_changed_since_freeze(env, monkeypatch):
+    run(env, "freeze")
+    run(env, "test")
+    out = env["out"]
+    sha = hashlib.sha256((out / "test_gate.json").read_bytes()).hexdigest()
+    (env["data"] / "VIX.csv").write_text("changed")
+    called = []
+    monkeypatch.setattr(alpaca_check, "main", lambda argv: called.append(argv))
+    run(env, "alpaca")
+    assert not called
+    assert json.loads((out / "alpaca_check.json").read_text()) == {
+        "status": "skipped", "reason": "raw cache changed since freeze"}
+    assert hashlib.sha256((out / "test_gate.json").read_bytes()).hexdigest() == sha

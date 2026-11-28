@@ -192,6 +192,12 @@ def stage_alpaca(args) -> None:
     if not (out / "test_look.lock").exists():
         raise RuntimeError(f"{out / 'test_look.lock'} missing; alpaca check needs the test look")
     try:
+        try:
+            _check_hashes(json.loads((out / "freeze.json").read_text())["raw_sha256"], args, "freeze.json")
+        except RuntimeError:
+            (out / "alpaca_check.json").write_text(json.dumps(
+                {"status": "skipped", "reason": "raw cache changed since freeze"}))
+            return
         alpaca_check.main(["--weights-file", str(out / "test_weights.parquet"),
                            "--lock-dir", str(out), "--out", str(out / "alpaca_check.json")])
     except Exception as e:  # network/credential failures must never touch the gate files
@@ -209,6 +215,9 @@ def main(argv=None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args.out = args.out or (Path(tempfile.mkdtemp(prefix="r02_smoke_")) if args.smoke
                             else REPO_ROOT / "outputs" / "r02")
+    if not args.smoke and args.out.resolve() != (REPO_ROOT / "outputs" / "r02").resolve():
+        raise RuntimeError(f"non-smoke runs spend the one-shot test set; --out must be "
+                           f"{REPO_ROOT / 'outputs' / 'r02'}, got {args.out}")
     if args.smoke and args.out.resolve().is_relative_to(REPO_ROOT / "outputs" / "r02"):
         ap.error("--smoke must not write under outputs/r02; use a separate --out")
     {"freeze": stage_freeze, "test": stage_test, "alpaca": stage_alpaca}[args.stage](args)
