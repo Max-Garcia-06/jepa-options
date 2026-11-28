@@ -1,5 +1,7 @@
 """Linear probes (ridge on VRP, logistic on crash label) on frozen embeddings."""
 
+import logging
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
@@ -9,6 +11,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from volj.config import LOGIT_CS, MIN_CRASH_POSITIVES, RIDGE_ALPHAS
+
+log = logging.getLogger(__name__)
 
 Kind = Literal["ridge", "logit"]
 
@@ -53,12 +57,14 @@ def brier(p: pd.Series, y: pd.Series) -> pd.Series:
     return (p - y) ** 2
 
 
-def select_param(kind: Kind, Xf, yf, Xs, ys) -> float:
+def select_param(kind: Kind, Xf, yf, Xs, ys, grid: Sequence[float] | None = None) -> float:
     """Grid value minimizing select-set loss (ridge MSE / logit Brier).
 
-    Ties resolve to the first value in grid order (np.argmin).
+    Ties resolve to the first value in grid order (np.argmin). `grid=None` uses the round-1
+    grid; a result at the first or last grid value is logged at WARNING.
     """
-    grid = RIDGE_ALPHAS if kind == "ridge" else LOGIT_CS
+    if grid is None:
+        grid = RIDGE_ALPHAS if kind == "ridge" else LOGIT_CS
     loss_fn = sq_error if kind == "ridge" else brier
     ks = ys.notna().to_numpy()
     losses = []
@@ -66,4 +72,7 @@ def select_param(kind: Kind, Xf, yf, Xs, ys) -> float:
         est = fit_probe(kind, Xf, yf, param)
         pred = predict(kind, est, Xs.loc[ks])
         losses.append(float(loss_fn(pred, ys.loc[ks]).mean()))
-    return float(grid[int(np.argmin(losses))])
+    best = float(grid[int(np.argmin(losses))])
+    if best in (float(grid[0]), float(grid[-1])):
+        log.warning("selected %s=%g at grid edge", "alpha" if kind == "ridge" else "C", best)
+    return best

@@ -85,3 +85,25 @@ def test_fit_probe_index_mismatch_raises():
     y = pd.Series(X[0].to_numpy(), index=X.index + pd.Timedelta(days=1))
     with pytest.raises(ValueError, match="index"):
         fit_probe("ridge", X, y, 1.0)
+
+
+def test_select_param_custom_grid():
+    X = _data(400)
+    y = pd.Series(X.to_numpy() @ np.array([1.0, -2.0, 0.5, 3.0]), index=X.index)
+    grid = (0.5, 2.0, 7.0)
+    a = select_param("ridge", X.iloc[:300], y.iloc[:300], X.iloc[300:], y.iloc[300:], grid=grid)
+    assert a in grid
+
+
+def test_select_param_edge_warning(caplog):
+    X = _data(400)
+    y = pd.Series(X.to_numpy() @ np.array([1.0, -2.0, 0.5, 3.0]), index=X.index)
+    grid = (1e-3, 1e-2, 1e6)  # clean signal -> smallest alpha wins (an edge)
+    with caplog.at_level("WARNING", logger="volj.probes"):
+        select_param("ridge", X.iloc[:300], y.iloc[:300], X.iloc[300:], y.iloc[300:], grid=grid)
+    assert "at grid edge" in caplog.text
+    caplog.clear()
+    grid = (1e8, 1e-3, 1e9)  # interior winner: no warning
+    with caplog.at_level("WARNING", logger="volj.probes"):
+        select_param("ridge", X.iloc[:300], y.iloc[:300], X.iloc[300:], y.iloc[300:], grid=grid)
+    assert "at grid edge" not in caplog.text

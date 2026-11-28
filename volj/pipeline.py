@@ -102,23 +102,27 @@ def _inputs(ctx: Ctx, encoders: list, fit: pd.DatetimeIndex, at: pd.DatetimeInde
     return out
 
 
-def tune(ctx: Ctx, encoders: list) -> dict:
-    """Inner-split tuning only: probe params, S3 (tau, h). Never sees val/test dates."""
+def tune(ctx: Ctx, encoders: list, ridge_grid=None, logit_grid=None, tau_quantiles=None) -> dict:
+    """Inner-split tuning only: probe params, S3 (tau, h). Never sees val/test dates.
+
+    Grid arguments default to None = the round-1 grids.
+    """
     fit, sel = ctx.splits["inner_fit"], ctx.splits["inner_select"]
     feats = _inputs(ctx, encoders, fit, fit.append(sel))
     thr = crash_threshold(ctx.vrp, fit)
     yc = crash_label(ctx.vrp, thr)
     probe, p_sel = {}, {}
     for name, F in feats.items():
-        ridge = select_param("ridge", F.loc[fit], ctx.vrp.loc[fit], F.loc[sel], ctx.vrp.loc[sel])
-        c = select_param("logit", F.loc[fit], yc.loc[fit], F.loc[sel], yc.loc[sel])
+        ridge = select_param("ridge", F.loc[fit], ctx.vrp.loc[fit], F.loc[sel], ctx.vrp.loc[sel],
+                             ridge_grid)
+        c = select_param("logit", F.loc[fit], yc.loc[fit], F.loc[sel], yc.loc[sel], logit_grid)
         probe[name] = {"ridge": ridge, "logit": c}
         est = fit_probe("logit", F.loc[fit], yc.loc[fit], c)
         p_sel[name] = predict("logit", est, F.loc[sel])
     p_sel["jepa"] = pd.concat([p_sel[f"jepa{k}"] for k in ctx.seeds], axis=1).mean(axis=1)
     s3 = {}
     for name in ("jepa", *INPUTS):
-        tau, h = select_s3(p_sel[name], ctx.spx, ctx.vix, ctx.cost)
+        tau, h = select_s3(p_sel[name], ctx.spx, ctx.vix, ctx.cost, tau_quantiles=tau_quantiles)
         s3[name] = {"tau": tau, "h": h}
     return {"inner_crash_threshold": thr, "probe": probe, "s3": s3}
 

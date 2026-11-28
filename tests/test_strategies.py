@@ -131,3 +131,39 @@ def test_select_s3_empty_raises():
 def test_s1_bad_std(std):
     with pytest.raises(ValueError):
         s1_weights(pd.Series([1.0]), std)
+
+
+def _near_constant_p(mkt):
+    spx, vix = mkt
+    rng = np.random.default_rng(1)
+    return pd.Series(0.1 + rng.normal(0, 0.005, len(spx)), index=spx.index)
+
+
+def test_select_s3_quantile_tau_fires(mkt):
+    spx, vix = mkt
+    p = _near_constant_p(mkt)
+    assert select_s3(p, spx, vix, 1.0)[0] >= 0.10  # round-1 grid: p never exceeds tau
+    tau, h = select_s3(p, spx, vix, 1.0, tau_quantiles=(0.5, 0.7, 0.9))
+    assert tau < p.max() and (p > tau).sum() >= 1
+    assert tau in set(np.quantile(p, (0.5, 0.7, 0.9)))
+
+
+def test_select_s3_default_never_hedges_on_low_p(mkt):
+    spx, vix = mkt
+    p = _near_constant_p(mkt).clip(upper=0.099)
+    tau, _ = select_s3(p, spx, vix, 1.0)
+    assert (p > tau).sum() == 0
+
+
+def test_select_s3_both_tau_args_raises(mkt):
+    spx, vix = mkt
+    p = _near_constant_p(mkt)
+    with pytest.raises(ValueError):
+        select_s3(p, spx, vix, 1.0, tau_grid=(0.1,), tau_quantiles=(0.5,))
+
+
+def test_select_s3_custom_grids(mkt):
+    spx, vix = mkt
+    p = _near_constant_p(mkt)
+    tau, h = select_s3(p, spx, vix, 1.0, tau_grid=(0.05,), h_grid=(0.25,))
+    assert (tau, h) == (0.05, 0.25)
