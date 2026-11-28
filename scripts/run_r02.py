@@ -22,6 +22,7 @@ import pandas as pd
 from volj import alpaca_check, r02
 from volj import config_r02 as c
 from volj.config import H
+from volj.controls import har_regressors
 from volj.data.fetch import CBOE_SYMS, load_raw
 from volj.gate import REPO_ROOT, acquire_test_lock, git_dirty, git_rev, write_report
 from volj.pipeline import (_restrict, hash_inputs, prelock_checks, prepare, require_clean_tree,
@@ -77,6 +78,16 @@ def _build_ctx(args, m: dict):
     return ctx
 
 
+def _check_r01_meta(m: dict, args) -> None:
+    """Non-smoke: round 1 must be a clean, real core run at the frozen cost."""
+    if args.smoke:
+        return
+    for key, want in (("smoke", False), ("feature_set", c.R1_FEATURE_SET), ("cost", c.R1_COST),
+                      ("dirty", False)):
+        if m.get(key) != want:
+            raise RuntimeError(f"r01 meta {key} is {m.get(key)!r}, expected {want!r}")
+
+
 def _alpha(args) -> float:
     """Frozen alpha; smoke round 1 tunes it, so smoke follows the r01 smoke params."""
     if not args.smoke:
@@ -85,7 +96,7 @@ def _alpha(args) -> float:
 
 
 def _val_replication(ctx, args) -> dict:
-    tr, va = ctx.splits[c.R1_FIT_SPLITS[0]], ctx.splits["val"]
+    tr, va = ctx.splits[c.R1_STD_SPLIT], ctx.splits["val"]
     w = s1_weights(r02.r1_predict(ctx, tr, va, _alpha(args)), r02._train_std(ctx))
     p = _restrict(ctx, w, c.R1_COST, *ctx.bounds("val"))
     ref = pd.read_parquet(args.r01_dir / "val_pnl.parquet")["S1__lastday"]
@@ -106,6 +117,7 @@ def stage_freeze(args) -> None:
     if c.R1_INPUT != "lastday":
         raise RuntimeError(f"R1_INPUT {c.R1_INPUT!r} is not implemented (only 'lastday')")
     m = _r01_meta(args)
+    _check_r01_meta(m, args)
     hashes = _check_hashes(m.get("input_sha256") or {}, args, "round-1 val run")
     ctx = _build_ctx(args, m)
     sanity = _val_replication(ctx, args)
@@ -132,10 +144,14 @@ def _preflight(args):
     _check_hashes(fz["raw_sha256"], args, "freeze.json")
     ctx = _build_ctx(args, fz)
     prelock_checks(ctx, fz["data_end"], c.R1_STRESS)
-    fit = r02.fit_dates(ctx, c.R1_FIT_SPLITS)  # train+val fit check on dates before the test split
-    k = H + 10  # HAR needs an embargoed fit
-    r02.comparator_weights(ctx, fit[:-k], fit[-5:])
-    r02.r1_weights(ctx, fit[:-k], fit[-5:])
+    fit, t = r02.fit_dates(ctx, c.R1_FIT_SPLITS), ctx.splits["test"]
+    r02.comparator_weights(ctx, fit, fit[-5:])  # exact post-lock fit set, at inside fit: no test dates
+    r02.r1_weights(ctx, fit, fit[-5:])
+    idx = ctx.spx.index  # date arithmetic only
+    if (idx.get_indexer(t) < 0).any() or idx.get_loc(fit[-1]) + H + 1 >= idx.get_loc(t[0]):
+        raise RuntimeError("HAR fit (train∪val) would overlap test dates")
+    if har_regressors(ctx.spx).loc[t].isna().any().any():
+        raise RuntimeError("NaN HAR regressors on test dates")
     return ctx, fz
 
 
@@ -148,6 +164,7 @@ def _run_test(args, ctx, fz) -> None:
     sens = r02.pnls(ctx, weights, c.R1_COST_SENS, lo, hi)
     pd.DataFrame(weights).to_parquet(out / "test_weights.parquet")  # before any gate
     pd.DataFrame(base).to_parquet(out / "test_pnl.parquet")
+    pd.DataFrame(sens).to_parquet(out / "test_pnl_sens.parquet")
     res = r02.evaluate(base, weights, c.R1_STRESS)
     res["cost_sensitivity"] = {"cost": c.R1_COST_SENS, "report_only": True,
                                **r02.evaluate(sens, weights, c.R1_STRESS)}

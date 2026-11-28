@@ -175,3 +175,71 @@ def test_alpaca_main_lock_dir_gate(tmp_path):
     w = tmp_path / "w.parquet"
     with pytest.raises(RuntimeError, match="test_look.lock"):
         alpaca_check.main(["--weights-file", str(w), "--lock-dir", str(tmp_path)])
+
+
+def test_test_refuses_har_overlap_before_lock(env, monkeypatch):
+    run(env, "freeze")
+    monkeypatch.setattr(r02s, "H", 10_000)  # force spx_pos(fit[-1]) + H + 1 >= spx_pos(test[0])
+    with pytest.raises(RuntimeError, match="would overlap test dates"):
+        run(env, "test")
+    assert not (env["out"] / "test_look.lock").exists()
+
+
+def test_test_refuses_git_rev_mismatch(env):
+    run(env, "freeze")
+    f = env["out"] / "freeze.json"
+    fz = json.loads(f.read_text())
+    fz["git_rev"] = "0" * 40
+    f.write_text(json.dumps(fz))
+    with pytest.raises(RuntimeError, match="git rev"):
+        run(env, "test")
+    assert not (env["out"] / "test_look.lock").exists()
+
+
+def test_test_persists_sens_pnl(env):
+    run(env, "freeze")
+    run(env, "test")
+    assert (env["out"] / "test_pnl_sens.parquet").exists()
+
+
+def test_nonsmoke_raw_key_set_mismatch():
+    with pytest.raises(RuntimeError, match="recorded raw input hashes"):
+        r02s._raw_keys({"raw/VIX.csv": "x"}, False)
+    assert r02s._raw_keys({"raw/VIX.csv": "x"}, True) == ["raw/VIX.csv"]
+
+
+def test_nonsmoke_data_end_refusal():
+    from types import SimpleNamespace
+    args = SimpleNamespace(smoke=False)
+    with pytest.raises(RuntimeError, match="data_end/test_end"):
+        r02s._build_ctx(args, {"data_end": "2026-11-19", "test_end": "2026-10-21"})
+
+
+@pytest.mark.parametrize("key,val", [("smoke", True), ("feature_set", "extended"),
+                                     ("cost", 2.0), ("dirty", True)])
+def test_nonsmoke_r01_meta_asserts(key, val):
+    from types import SimpleNamespace
+    m = {"smoke": False, "feature_set": "core", "cost": 1.0, "dirty": False}
+    r02s._check_r01_meta(m, SimpleNamespace(smoke=False))
+    m[key] = val
+    with pytest.raises(RuntimeError, match=key):
+        r02s._check_r01_meta(m, SimpleNamespace(smoke=False))
+    r02s._check_r01_meta(m, SimpleNamespace(smoke=True))  # smoke skips
+
+
+def test_alpaca_lock_dir_accepted_and_default(tmp_path, monkeypatch):
+    import volj.data.fetch as fetch
+    (tmp_path / "test_look.lock").write_text("x")
+
+    class Past(Exception):
+        pass
+
+    def stop(*a, **k):
+        raise Past()
+
+    monkeypatch.setattr(fetch, "load_raw", stop)
+    with pytest.raises(Past):  # got past the lock gate
+        alpaca_check.main(["--weights-file", str(tmp_path / "w.parquet"),
+                           "--lock-dir", str(tmp_path)])
+    with pytest.raises(RuntimeError, match="outputs/r01/core/test_look.lock"):
+        alpaca_check.main(["--weights-file", str(tmp_path / "w.parquet")])
