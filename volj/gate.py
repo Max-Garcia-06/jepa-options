@@ -111,19 +111,25 @@ def git_dirty() -> bool:
         return True
 
 
-def acquire_test_lock(out_dir: Path) -> None:
+def acquire_test_lock(out_dir: Path, precondition: Path | None = None) -> None:
+    """Create the one-shot test lock. `precondition` (a file that must exist) replaces the
+    round-1 val-gate eligibility check; the already-evaluated check always comes first."""
     out_dir = Path(out_dir)
     lock = out_dir / "test_look.lock"
     if lock.exists():
         raise RuntimeError("test set already evaluated")
-    gate = out_dir / "val_gate.json"
-    eligible = False
-    if gate.exists():
-        data = json.loads(gate.read_text())
-        eligible = any(isinstance(v, dict) and v.get("eligible_for_test") is True
-                       for v in data.values())
-    if not eligible:
-        raise RuntimeError("val gate not passed")
+    if precondition is not None:
+        if not Path(precondition).exists():
+            raise RuntimeError(f"precondition missing: {precondition}")
+    else:
+        gate = out_dir / "val_gate.json"
+        eligible = False
+        if gate.exists():
+            data = json.loads(gate.read_text())
+            eligible = any(isinstance(v, dict) and v.get("eligible_for_test") is True
+                           for v in data.values())
+        if not eligible:
+            raise RuntimeError("val gate not passed")
     payload = {"timestamp": datetime.now(timezone.utc).isoformat(), "git_rev": git_rev()}
     with open(lock, "x") as f:
         json.dump(payload, f)

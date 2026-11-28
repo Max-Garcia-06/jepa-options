@@ -283,8 +283,10 @@ def main(argv=None) -> None:
                     help="parquet of a weights Series indexed by date; needs test_look.lock")
     ap.add_argument("--feature-set", choices=sorted(FEATURE_SETS), default="core")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--lock-dir", type=Path, default=None,
+                    help="dir holding test_look.lock (default outputs/r01/<feature-set>)")
     a = ap.parse_args(argv)
-    out_dir = REPO_ROOT / "outputs" / "r01" / a.feature_set
+    out_dir = a.lock_dir or REPO_ROOT / "outputs" / "r01" / a.feature_set
     out = a.out or out_dir / "alpaca_check.json"
     if a.weights_file is not None:
         require_weights_unlocked(out_dir)
