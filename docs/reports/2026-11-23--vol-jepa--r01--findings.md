@@ -82,7 +82,14 @@ I ran this with always-short weights only, because the window (2024-02 → 2026-
 
 ## 7. Known defects and caveats
 
-- **The cost-sensitivity block came out empty** (`cost_sensitivity.strategies = {}`). This is a pipeline bug in a report-only section and doesn't change any verdict. Because nothing passed at 1.0 vol pt, a 2.0 vol-pt cost can only lower short-vol P&L further.
+- **Correction (2026-11-27):** an earlier version of this report said the cost-sensitivity block was empty. That was wrong. My analysis script read the block with the wrong keys, and the block was populated all along. The results at a 2.0 vol-pt cost (report-only, no verdict changes):
+
+  | | S1 Sharpe | S2 Sharpe | S3 Sharpe | strategy pass | JEPA pass |
+  |---|---|---|---|---|---|
+  | core | 0.30 | −0.38 | 0.735 | none | none |
+  | extended | −0.07 | −0.37 | 0.68 | S1, S2 | none |
+
+  The extended S1/S2 "strategy passes" at 2.0 come from beating an always-short benchmark that loses more at the higher cost. G1 still failed, so they are not eligible.
 - **Tuning asymmetry (Ruling 5):** the JEPA encoder was pretrained on all of train, including the 2015–16 select years. PCA for tuning was fit only on 2008–14. This favors JEPA, and it still lost.
 - **Different crash thresholds:** the core and extended crash labels use different train starts (2008 vs 2011), so their thresholds differ.
 - `select_s3` scores P&L only through the last inner-select signal date. That is conservative.
@@ -93,4 +100,4 @@ I ran this with always-short weights only, because the window (2024-02 → 2026-
 1. **Close "JEPA on daily index vol state."** Tier 1 failed cleanly. Together with ca-jepa, that makes two pre-registered negatives on daily index data. More epochs or architecture tweaks don't address the cause: the raw features already contain the information.
 2. **If representation learning stays the goal, change the input, not the model.** Round 2 on the full implied-vol surface needs WRDS or bought data. A surface is high-dimensional and redundant, which is where a learned embedding can plausibly beat raw features. Single-stock earnings vol is another option, with far more samples. Reuse this gate unchanged.
 3. **If trading is the goal, pre-register a simple VRP-timing strategy.** Use last-day raw features or HAR as a non-JEPA track, and give it the one test-set look. The gate, P&L engine and Alpaca check are all reusable as built.
-4. **Fix the design issues first:** the cost-sensitivity bug; a τ grid that can fire when probabilities sit near the base rate (S3 never hedged); and a regularization grid that doesn't put every input at its edge.
+4. **Fix the design issues first:** a τ grid that can fire when probabilities sit near the base rate (S3 never hedged); and a regularization grid that doesn't put every input at its edge.
