@@ -248,10 +248,18 @@ def test_alpaca_lock_dir_accepted_and_default(tmp_path, monkeypatch):
 @pytest.mark.parametrize("stage", ["freeze", "test"])
 def test_nonsmoke_refuses_unpinned_out(tmp_path, stage):
     out = tmp_path / "elsewhere"
+    real = ROOT / "outputs" / "r02"
+
+    def snapshot():
+        if not real.exists():
+            return None
+        return {p.name: p.stat().st_mtime_ns for p in real.iterdir()}
+
+    before = snapshot()
     with pytest.raises(RuntimeError, match="outputs/r02"):
         r02s.main(["--stage", stage, "--out", str(out)])
     assert not out.exists()
-    assert not (ROOT / "outputs" / "r02").exists()
+    assert snapshot() == before  # real outputs/r02 untouched (may exist post-test)
 
 
 def test_alpaca_skips_when_raw_changed_since_freeze(env, monkeypatch):
