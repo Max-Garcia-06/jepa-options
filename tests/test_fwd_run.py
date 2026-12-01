@@ -85,7 +85,12 @@ def test_normal_day_enters_both_books_and_hedges(env):
         want = -round(n * fly_delta(fly600(b), q, 600.0, TODAY))
         assert led.hedge_shares(bk) == want
     assert want != 0
-    assert json.loads((tmp / "out" / "runs" / "2026-12-01.json").read_text())["status"] == "done"
+    js = json.loads((tmp / "out" / "runs" / "2026-12-01.json").read_text())
+    assert js["status"] == "done" and js["signal"]["weight"] == pytest.approx(1.0)
+    assert js["signal"]["date"] == "2026-11-30" and js["account"] == {"equity": 100_000.0, "options_bp": 500_000.0}
+    assert js["shadow"]["call_bid_ask"] == [9.9, 10.1] and js["shadow"]["spy"] == 600.0
+    assert [(o["id"], o["filled"], o["fill_price"]) for o in js["orders"]] == [
+        ("fake-1", 10, pytest.approx(16.0)), ("fake-2", 40, pytest.approx(16.0))]
     assert led.last_run_date() == TODAY
     assert not [k for k in entries(led) if k[1] != "2026-12-01"]  # first run ever: nothing missed
 
@@ -150,10 +155,15 @@ def test_late_run_places_no_orders(env):
     assert len(entries(led)) == 2
 
 
-def test_too_early_run_is_late(env):
-    b, led, *_ = env
+def test_too_early_run_records_nothing_and_does_not_block_real_run(env):
+    b, led, tmp, _ = env
     b.clock = b.clock.replace(hour=15, minute=34)
-    assert go(env)["status"] == "late"
+    assert go(env)["status"] == "too_early"
+    assert entries(led) == {} and led.last_run_date() is None and b.submitted == []
+    assert not (tmp / "out" / "runs" / "2026-12-01.json").exists()
+    b.clock = b.clock.replace(minute=40)
+    assert go(env)["status"] == "done"
+    assert entries(led)[("har", "2026-12-01")][0] == "filled"
 
 
 def test_early_close_day_skips(env):
@@ -331,6 +341,8 @@ def test_error_notifies_and_marks_run(env):
     assert notes and "spy down" in notes[0]
     assert led._db.execute("SELECT status FROM runs").fetchone()[0] == "error"
     assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='error'").fetchone()[0] == 1
+    js = json.loads((env[2] / "out" / "runs" / "2026-12-01.json").read_text())
+    assert js["status"] == "error" and "spy down" in js["error"]
 
 
 def test_duplicate_order_not_reentered(env):
@@ -353,3 +365,76 @@ def test_hedge_skipped_on_bad_quote_keeps_shares(env):
     go(env)
     assert led.hedge_shares("always_short") == 7
     assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='hedge_skipped'").fetchone()[0] >= 1
+
+
+def test_spy_only_mismatch_reports_and_run_continues(env):
+    b, led, _, notes = env
+    seed_tranche(b, led)  # due for exit
+    led.add_hedge(date(2026, 11, 2), "always_short", -100, 600.0, None)
+    b._pos["SPY"] = -70.0
+    s = go(env)
+    assert s["status"] == "done"
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='assignment'").fetchone()[0] == 0
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='reconcile_mismatch'").fetchone()[0] == 1
+    assert any("reconcile" in n for n in notes)
+    assert led._db.execute("SELECT status FROM tranches WHERE id=1").fetchone()[0] == "closed"
+
+
+def slow_stock(b, fill_on_poll=None):
+    orig = b.submit_stock
+
+    def wrapped(qty, cid):
+        b.fill_next, b.fill_on_poll = "none", fill_on_poll
+        return orig(qty, cid)
+    b.submit_stock = wrapped
+
+
+def test_hedge_fill_landing_after_submit_is_recorded(env):
+    b, led, *_ = env
+    slow_stock(b, (3, "full"))
+    go(env)
+    want = -round(10 * fly_delta(fly600(b), b.quote_map, 600.0, TODAY))
+    assert want != 0 and led.hedge_shares("always_short") == want
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='hedge_pending'").fetchone()[0] == 0
+
+
+def test_hedge_never_filled_is_not_booked(env):
+    b, led, *_ = env
+    slow_stock(b)
+    go(env)
+    assert led.hedge_shares("always_short") == 0 and led.hedge_shares("har") == 0
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='hedge_pending'").fetchone()[0] == 2
+
+
+def test_fill_landing_while_cancel_pending_is_recorded(env):
+    b, led, *_ = env
+    b.cancel = lambda oid: None  # cancel acknowledged only later
+    b.fill_next = "none"
+    b.fill_on_poll = (22, "full")
+    go(env)
+    assert {t.book: t.contracts for t in led.open_tranches()}["always_short"] == 10
+    assert entries(led)[("always_short", "2026-12-01")][0] == "filled"
+
+
+def test_orders_after_cutoff_are_skipped_as_late(env):
+    b, led, *_ = env
+    seed_tranche(b, led)  # exit due
+    inputs = mk_inputs()
+
+    def slow():
+        b.clock = b.clock.replace(hour=15, minute=58, second=30)
+        return inputs()
+    go(env, inputs=slow)
+    assert b.submitted == []
+    assert entries(led)[("always_short", "2026-12-01")][:2] == ("skipped", "late")
+    kinds = [r[0] for r in led._db.execute("SELECT kind FROM events")]
+    assert kinds.count("late_skip") >= 2  # the exit and the hedge
+
+
+def test_last_session_before_expiry_exits_at_market(env):
+    b, led, *_ = env
+    b.clock = datetime(2026, 12, 30, 15, 40, tzinfo=ET)
+    seed_tranche(b, led, entry=date(2026, 11, 30))
+    go(env, inputs=mk_inputs(date(2026, 12, 29)))
+    ex = [o for o in b.submitted if "-close-" in o.get("client_order_id", "")]
+    assert len(ex) == 1 and ex[0]["net_credit"] is None
