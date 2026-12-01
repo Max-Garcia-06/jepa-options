@@ -35,7 +35,8 @@ class Fly:
 def pick_expiry(contracts: list[Contract], entry: date, n_sessions: Callable[[date, date], int],
                 hold: int = HOLD, target_dte: int = TARGET_DTE) -> date | None:
     target = entry + timedelta(days=target_dte)
-    ok = [e for e in {c.expiry for c in contracts} if n_sessions(entry, e) >= hold]
+    # hold + 1: the exit session (hold sessions after entry) must fall strictly before expiry day
+    ok = [e for e in {c.expiry for c in contracts} if n_sessions(entry, e) >= hold + 1]
     if not ok:
         return None
     return min(ok, key=lambda e: (abs((e - target).days), e))

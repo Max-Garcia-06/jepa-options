@@ -26,8 +26,21 @@ CS = (mk(date(2026, 12, 24), [680]) + mk(EXP, range(640, 721)) + mk(date(2027, 1
       + mk(date(2027, 1, 16), [680]))
 
 
-def test_pick_expiry_nearest_30d_with_21_sessions():
+def test_pick_expiry_nearest_30d_with_22_sessions():
     assert pick_expiry(CS, date(2026, 12, 1), n_sessions=weekday_count) == EXP
+
+
+def test_pick_expiry_exit_day_is_strictly_before_expiry():
+    # 12-30 has exactly HOLD=21 sessions after 12-01: the 21st-session exit would land on expiry day
+    assert weekday_count(date(2026, 12, 1), date(2026, 12, 30)) == 21
+    assert pick_expiry(mk(date(2026, 12, 30), [680]), date(2026, 12, 1), weekday_count) is None
+    assert pick_expiry(mk(date(2026, 12, 30), [680]) + mk(EXP, [680]), date(2026, 12, 1), weekday_count) == EXP
+    for entry in (date(2026, 12, 1), date(2026, 12, 2), date(2027, 1, 4)):
+        for e in range(40):
+            exp = entry + timedelta(days=e)
+            got = pick_expiry(mk(exp, [680]), entry, weekday_count)
+            if got:  # the 21st session after entry is strictly before expiry
+                assert weekday_count(entry, got) - 21 >= 1
 
 
 def test_pick_expiry_tie_goes_earlier():

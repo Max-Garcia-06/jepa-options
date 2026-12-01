@@ -102,6 +102,23 @@ P&L from those contracts' daily bars and compares it with the backtest proxy.
 
 **Prices and marks** — see §5a (quote feed).
 
+**Amendment 2026-12-01 (before freeze, no trades yet):** expiry must have
+≥ HOLD+1 sessions after entry so the exit day is strictly before expiry day;
+tranches past expiry are marked expired and never traded. (Reason: Alpaca
+starts its expiry sweep at 15:30 ET on expiration day, before our 15:45 exit,
+and an order on an expiring contract can be rejected. HOLD stays 21, so the
+comparison with the shadow and proxy is unchanged.) Consequences pinned in
+code: `pick_expiry` requires `n_sessions(entry, expiry) >= HOLD + 1`; a
+tranche (open or assigned-pending) whose expiry is on or before today is set
+to status `expired`, excluded from exits, hedges and expected positions,
+logged as event `expired_open` with a notification, and the run continues.
+Report conventions fixed in the same amendment: the exposure-matched
+always-short scale is HAR realized mean contracts / always-short realized
+mean contracts (§8 wording, not the nominal `AS_BASE`); `n_sessions` for the
+90% run criterion counts sessions from the first run through `asof`,
+excluding `asof` when no run row exists for it; the center strike uses
+Python `round(spot)` (banker's rounding at exact .5, as in `alpaca_check`).
+
 ## 5. Account and sizing
 
 - Max creates a **new paper account** with a larger balance (target $1,000,000;
