@@ -469,3 +469,37 @@ def test_assigned_legs_stay_expected_until_closed_then_retry(env):
     assert led._db.execute("SELECT exit_date FROM tranches WHERE id=1").fetchone()[0] == "2026-12-02"
     nz = lambda d: {k: v for k, v in d.items() if v}  # noqa: E731
     assert nz(led.expected_positions()) == nz(b.positions())  # day-2 entries overlap; totals must match
+
+
+def test_partial_assign_close_retries_only_the_remainder(env):
+    b, led, *_ = env
+    fly = seed_tranche(b, led, entry=date(2026, 11, 20))
+    del b._pos[fly.short_call]
+    b._pos["SPY"] = -500.0
+    orig = b.submit_mleg
+
+    def part(legs, qty, nc, cid):
+        if "assign-close" in cid:
+            b.fill_next = 3
+        return orig(legs, qty, nc, cid)
+    b.submit_mleg = part
+    go(env)
+    b.submit_mleg = orig
+    assert led._db.execute("SELECT exit_date, assigned_closed_qty FROM tranches WHERE id=1").fetchone()[:] == (None, 3)
+    assert led.expected_positions()[fly.long_call] == 2 + 50  # 2 left of the seeded tranche + day-1 entries
+    b.clock = datetime(2026, 12, 2, 15, 40, tzinfo=ET)
+    go(env, inputs=mk_inputs(date(2026, 12, 1)))
+    cl = [o for o in b.submitted if o.get("client_order_id") == "as-2026-12-02-assign-close-1"]
+    assert len(cl) == 1 and cl[0]["qty"] == 2
+    assert led._db.execute("SELECT exit_date FROM tranches WHERE id=1").fetchone()[0] == "2026-12-02"
+    nz = lambda d: {k: v for k, v in d.items() if v}  # noqa: E731
+    assert nz(led.expected_positions()) == nz(b.positions())
+    s = json.loads((env[2] / "out" / "runs" / "2026-12-02.json").read_text())
+    assert s["account"]["equity"] == 100_000.0
+
+
+def test_account_block_present_on_no_quote_day(env):
+    b, led, tmp, _ = env
+    b.quote_map[fly600(b).long_call] = Quote(0.0, 0.1)
+    go(env)
+    assert json.loads((tmp / "out" / "runs" / "2026-12-01.json").read_text())["account"]["options_bp"] == 500_000.0

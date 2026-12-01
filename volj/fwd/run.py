@@ -154,15 +154,18 @@ class _Day:
                 self.ev("late_skip", {"what": "assign_close", "tranche": t.id})
                 continue
             cid = f"{ORDER_PREFIX[t.book]}{self.today}-assign-close-{t.id}"
-            oid = self.submit(self.b.submit_mleg, legs, t.contracts, None, cid=cid)
+            todo = t.contracts - t.assigned_closed
+            oid = self.submit(self.b.submit_mleg, legs, todo, None, cid=cid)
             if oid is None:
                 continue
             st = self.finish_order(oid)
-            if st.filled_qty >= t.contracts:
+            if st.filled_qty:
+                self.led.add_assigned_closed(t.id, st.filled_qty)
+            if st.filled_qty >= todo:
                 self.led.close_assigned_legs(t.id, self.today, st.filled_avg_price, oid)
             else:
-                self.ev("assign_close_unfilled", {"tranche": t.id, "filled": st.filled_qty})
-                self.notify(f"fwd: assigned tranche {t.id} legs not closed ({st.filled_qty}/{t.contracts})")
+                self.ev("assign_close_unfilled", {"tranche": t.id, "filled": st.filled_qty, "of": todo})
+                self.notify(f"fwd: assigned tranche {t.id} legs not fully closed ({st.filled_qty}/{todo})")
 
     def detect_assignment(self) -> None:
         exp, act = self.led.expected_positions(), self.b.positions()
@@ -207,6 +210,8 @@ class _Day:
         self.missed(last)
         self.reconcile()
         exits = self.plan_exits()
+        acct = b.account()
+        self.s["account"] = {"equity": acct.equity, "options_bp": acct.options_bp}
         # signal: StaleInput (or an inputs failure) skips only HAR
         w = None
         try:
@@ -270,7 +275,6 @@ class _Day:
                 self.rec(bk, sig, w if bk == "har" else 1.0, 0, "skipped", "no_quote")
             return orders
         acct = self.b.account()
-        self.s["account"] = {"equity": acct.equity, "options_bp": acct.options_bp}
         bp = acct.options_bp
         for bk in active:
             wt = 1.0 if bk == "always_short" else w
