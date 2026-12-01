@@ -12,7 +12,7 @@ from volj.config_fwd import SKIP_REASONS
 from volj.fwd.contracts import Fly
 
 ENTRY_STATUSES = ("filled", "partial", "unfilled", "skipped", "zero")
-TRANCHE_STATUSES = ("open", "closed", "assigned")
+TRANCHE_STATUSES = ("open", "closed", "assigned", "expired")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS entries(
@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS tranches(
     contracts INTEGER NOT NULL, credit REAL NOT NULL, mid_at_submit REAL NOT NULL,
     entry_order_id TEXT, exit_date TEXT, exit_debit REAL, exit_order_id TEXT,
     status TEXT NOT NULL DEFAULT 'open', assigned_legs TEXT, assigned_closed_qty INTEGER NOT NULL DEFAULT 0,
-    assigned_debit_sum REAL DEFAULT 0);
+    assigned_debit_sum REAL DEFAULT 0, exit_closed_qty INTEGER NOT NULL DEFAULT 0,
+    exit_debit_sum REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS hedges(
     date TEXT NOT NULL, book TEXT NOT NULL, shares INTEGER NOT NULL, price REAL NOT NULL,
     order_id TEXT);
@@ -81,6 +82,12 @@ class Tranche:
     status: str
     assigned_legs: tuple[str, ...] = ()  # short legs assigned away (status 'assigned')
     assigned_closed: int = 0  # contracts of the surviving legs already closed
+    exit_closed: int = 0  # contracts of an open tranche already bought back by partial exit fills
+
+    @property
+    def remaining(self) -> int:
+        """Contracts still held on the account."""
+        return self.contracts - (self.assigned_closed if self.status == "assigned" else self.exit_closed)
 
 
 class Ledger:
@@ -96,6 +103,10 @@ class Ledger:
             self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_closed_qty INTEGER NOT NULL DEFAULT 0")
         if "assigned_debit_sum" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
             self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_debit_sum REAL DEFAULT 0")
+        if "exit_closed_qty" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
+            self._db.execute("ALTER TABLE tranches ADD COLUMN exit_closed_qty INTEGER NOT NULL DEFAULT 0")
+        if "exit_debit_sum" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
+            self._db.execute("ALTER TABLE tranches ADD COLUMN exit_debit_sum REAL DEFAULT 0")
         self._db.commit()
 
     def close(self) -> None:
@@ -156,7 +167,7 @@ class Ledger:
             credit=r["credit"], mid_at_submit=r["mid_at_submit"], entry_order_id=r["entry_order_id"],
             exit_date=_d(r["exit_date"]), exit_debit=r["exit_debit"], exit_order_id=r["exit_order_id"],
             status=r["status"], assigned_legs=tuple(json.loads(r["assigned_legs"] or "[]")),
-            assigned_closed=r["assigned_closed_qty"] or 0)
+            assigned_closed=r["assigned_closed_qty"] or 0, exit_closed=r["exit_closed_qty"] or 0)
 
     def open_tranches(self, book: str | None = None) -> list[Tranche]:
         sql, args = "SELECT * FROM tranches WHERE status='open'", ()
@@ -170,6 +181,30 @@ class Ledger:
                           " WHERE id=?", (_iso(exit_date), debit, order_id, tranche_id))
         if cur.rowcount != 1:
             raise KeyError(f"no tranche {tranche_id}")
+
+    def add_exit_closed(self, tranche_id: int, qty: int, price: float | None, order_id: str) -> None:
+        """Accumulate a partial exit fill; an unknown fill price makes the debit sum NULL (unknown).
+        order_id marks the last order booked, so a rerun can tell it was already counted."""
+        cur = self._write("UPDATE tranches SET exit_closed_qty=exit_closed_qty+?,"
+                          " exit_debit_sum=exit_debit_sum+?, exit_order_id=? WHERE id=? AND status='open'",
+                          (qty, None if price is None else qty * price, order_id, tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no open tranche {tranche_id}")
+
+    def finish_exit(self, tranche_id: int, exit_date: date, order_id: str) -> None:
+        """Close a tranche whose partial exits sum to its contracts; debit is the qty-weighted average."""
+        cur = self._write("UPDATE tranches SET status='closed', exit_date=?, exit_debit=exit_debit_sum/contracts,"
+                          " exit_order_id=? WHERE id=? AND status='open'",
+                          (_iso(exit_date), order_id, tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no open tranche {tranche_id}")
+
+    def expire_tranche(self, tranche_id: int) -> None:
+        """The tranche reached its expiry day unclosed: never traded again, excluded from expected positions."""
+        cur = self._write("UPDATE tranches SET status='expired' WHERE id=? AND status IN ('open','assigned')",
+                          (tranche_id,))
+        if cur.rowcount != 1:
+            raise KeyError(f"no open or assigned tranche {tranche_id}")
 
     def flag_tranche(self, tranche_id: int, status: str) -> None:
         if status not in TRANCHE_STATUSES:
@@ -190,11 +225,13 @@ class Ledger:
                                 " ORDER BY id").fetchall()
         return [self._tranche(r) for r in rows]
 
-    def add_assigned_closed(self, tranche_id: int, qty: int, price: float | None) -> None:
+    def add_assigned_closed(self, tranche_id: int, qty: int, price: float | None,
+                            order_id: str | None = None) -> None:
         """Accumulate a partial close; an unknown fill price makes the debit sum NULL (unknown)."""
         cur = self._write("UPDATE tranches SET assigned_closed_qty=assigned_closed_qty+?,"
-                          " assigned_debit_sum=assigned_debit_sum+? WHERE id=? AND status='assigned'",
-                          (qty, None if price is None else qty * price, tranche_id))
+                          " assigned_debit_sum=assigned_debit_sum+?, exit_order_id=COALESCE(?, exit_order_id)"
+                          " WHERE id=? AND status='assigned'",
+                          (qty, None if price is None else qty * price, order_id, tranche_id))
         if cur.rowcount != 1:
             raise KeyError(f"no assigned tranche {tranche_id}")
 
@@ -210,6 +247,12 @@ class Ledger:
     def add_hedge(self, date: date, book: str, shares: int, price: float, order_id: str | None) -> None:
         self._write("INSERT INTO hedges(date, book, shares, price, order_id) VALUES(?,?,?,?,?)",
                     (_iso(date), book, shares, price, order_id))
+
+    def hedge_booked(self, order_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM hedges WHERE order_id=?", (order_id,)).fetchone() is not None
+
+    def entry_order_booked(self, order_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM tranches WHERE entry_order_id=?", (order_id,)).fetchone() is not None
 
     def hedge_shares(self, book: str) -> int:
         r = self._db.execute("SELECT COALESCE(SUM(shares),0) FROM hedges WHERE book=?", (book,)).fetchone()
@@ -279,14 +322,16 @@ class Ledger:
                 for r in self._db.execute(sql + " ORDER BY rowid", args).fetchall()]
 
     # reconciliation
-    def expected_positions(self) -> dict[str, float]:
+    def expected_positions(self, exclude: frozenset[int] | set[int] = frozenset()) -> dict[str, float]:
         pos: dict[str, float] = {}
         for t in self.open_tranches() + self.pending_assigned():
+            if t.id in exclude:
+                continue
             f = t.fly
             for sym, sign in ((f.short_call, -1), (f.short_put, -1), (f.long_call, 1), (f.long_put, 1)):
                 if sym in t.assigned_legs:
                     continue
-                n = t.contracts - (t.assigned_closed if t.status == "assigned" else 0)
+                n = t.remaining
                 pos[sym] = pos.get(sym, 0) + sign * n
         pos["SPY"] = sum(self.hedge_shares(b) for b in
                          [r[0] for r in self._db.execute("SELECT DISTINCT book FROM hedges")])

@@ -3,24 +3,21 @@
 import json
 import subprocess
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import date, time, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from volj.config_fwd import (AS_BASE, BOOKS, BP_FLOOR_FRAC, ENTRY_CANCEL_ET, ENTRY_SUBMIT_ET,
-                             HAR_BASE, HOLD, NO_ORDERS_AFTER_ET, ORDER_PREFIX, RUN_OPEN_ET,
-                             TARGET_DTE)
+from volj.config_fwd import (AS_BASE, BOOKS, BP_FLOOR_FRAC, HAR_BASE, HOLD, NO_ORDERS_AFTER_ET,
+                             ORDER_PREFIX, RUN_OPEN_ET, TARGET_DTE)
 from volj.data.fetch import fetch_cboe, fetch_spx
-from volj.fwd.broker import Broker, DuplicateOrder
+from volj.fwd.broker import Broker
 from volj.fwd.contracts import fly_credit, fly_delta, max_loss, pick_expiry, pick_fly
 from volj.fwd.ledger import Ledger
+from volj.fwd.orders import ET, OrderMixin, at as _at
 from volj.fwd.signal import HarModel, StaleInput, har_weight
 
-ET = ZoneInfo("America/New_York")
 ONE = timedelta(days=1)
-TERMINAL = ("filled", "canceled", "expired", "rejected")
 
 
 def load_live_inputs(cache_dir: Path) -> tuple[pd.Series, pd.Series]:
@@ -36,14 +33,11 @@ def notify_mac(msg: str) -> None:
         pass
 
 
-def _at(day: date, hm: tuple[int, int]) -> datetime:
-    return datetime.combine(day, time(*hm), tzinfo=ET)
-
-
-class _Day:
+class _Day(OrderMixin):
     def __init__(self, broker: Broker, ledger: Ledger, today: date, out_dir: Path, dry: bool,
                  notify: Callable[[str], None]):
         self.b, self.led, self.today, self.out, self.dry, self.notify = broker, ledger, today, Path(out_dir), dry, notify
+        self.expired: set[int] = set()  # tranche ids found at/after expiry this run (never traded)
         self.s: dict = {"date": today.isoformat(), "status": None, "dry_run": dry, "books": {},
                         "orders": [], "events": []}
 
@@ -75,57 +69,6 @@ class _Day:
                 p.write_text(json.dumps(self.s, indent=2, default=str))
         return self.s
 
-    def late(self) -> bool:
-        return self.b.now() >= _at(self.today, NO_ORDERS_AFTER_ET)
-
-    def settled(self, oid: str):
-        """Re-read after a cancel until the order is terminal (bounded: 5 x 2 s)."""
-        for _ in range(5):
-            st = self.b.order(oid)
-            if st.status in TERMINAL:
-                return st
-            self.b.sleep_until(self.b.now() + timedelta(seconds=2))
-        return self.b.order(oid)
-
-    def finish_order(self, oid: str):
-        """Poll a stock order to a terminal status (60 s or the 15:58 cutoff); else cancel and settle."""
-        deadline = min(self.b.now() + timedelta(seconds=60), _at(self.today, NO_ORDERS_AFTER_ET))
-        while True:
-            st = self.b.order(oid)
-            if st.status in TERMINAL:
-                return st
-            if self.b.now() >= deadline:
-                break
-            self.b.sleep_until(min(self.b.now() + timedelta(seconds=5), deadline))
-        self.b.cancel(oid)
-        return self.settled(oid)
-
-    def stock_trade(self, book: str, qty: int, cid: str, spot: float, kind: str) -> int:
-        """Submit a SPY order and book the shares actually filled; returns filled shares (signed)."""
-        if self.late():
-            self.ev("late_skip", {"what": kind, "book": book, "qty": qty})
-            return 0
-        oid = self.submit(self.b.submit_stock, qty, cid=cid)
-        if oid is None:
-            return 0
-        f = self.finish_order(oid).filled_qty
-        signed = int(f if qty > 0 else -f)
-        if f:
-            self.led.add_hedge(self.today, book, signed, spot, oid)
-        self.s.setdefault("stock_trades", []).append({"kind": kind, "book": book, "cid": cid, "id": oid,
-                                                      "qty": qty, "filled": signed, "price": spot})
-        if f < abs(qty):
-            self.ev("hedge_pending", {"book": book, "kind": kind, "filled": f, "of": abs(qty)})
-        return signed
-
-    def submit(self, fn, *args, cid: str):
-        try:
-            return fn(*args, cid)
-        except DuplicateOrder as e:
-            self.ev("duplicate_order", {"client_order_id": cid, "error": str(e)})
-            self.notify(f"fwd: duplicate order {cid}; not re-entering")
-            return None
-
     # --- steps ---
     def missed(self, last: date | None) -> None:
         if last is None:
@@ -143,39 +86,31 @@ class _Day:
         self.detect_assignment()
         self.close_assigned()
 
-    def close_assigned(self) -> None:
-        """Market-close the surviving legs of assigned tranches (retried each run until filled)."""
-        for t in self.led.pending_assigned():
-            legs = [lg for lg in t.fly.legs(opening=False) if lg.symbol not in t.assigned_legs]
-            if self.dry:
-                self.ev("assign_close_pending", {"tranche": t.id})
+    def expire_past(self) -> None:
+        """Tranches whose expiry is today or earlier are never traded: mark expired, log, notify."""
+        for t in self.led.open_tranches() + self.led.pending_assigned():
+            if t.expiry > self.today:
                 continue
-            if self.late():
-                self.ev("late_skip", {"what": "assign_close", "tranche": t.id})
-                continue
-            cid = f"{ORDER_PREFIX[t.book]}{self.today}-assign-close-{t.id}"
-            todo = t.contracts - t.assigned_closed
-            oid = self.submit(self.b.submit_mleg, legs, todo, None, cid=cid)
-            if oid is None:
-                continue
-            st = self.finish_order(oid)
-            if st.filled_qty:
-                self.led.add_assigned_closed(t.id, st.filled_qty, st.filled_avg_price)
-            if st.filled_qty >= todo:
-                self.led.close_assigned_legs(t.id, self.today, oid)
-            else:
-                self.ev("assign_close_unfilled", {"tranche": t.id, "filled": st.filled_qty, "of": todo})
-                self.notify(f"fwd: assigned tranche {t.id} legs not fully closed ({st.filled_qty}/{todo})")
+            self.expired.add(t.id)
+            self.ev("expired_open", {"tranche": t.id, "book": t.book, "expiry": t.expiry.isoformat(),
+                                     "was": t.status, "remaining": t.remaining})
+            self.notify(f"fwd: tranche {t.id} ({t.book}) reached expiry {t.expiry} still {t.status}; "
+                        "marked expired, not traded; check the account")
+            if not self.dry:
+                self.led.expire_tranche(t.id)
+
+    def live_open(self, book: str | None = None):
+        return [t for t in self.led.open_tranches(book) if t.id not in self.expired]
 
     def detect_assignment(self) -> None:
-        exp, act = self.led.expected_positions(), self.b.positions()
+        exp, act = self.led.expected_positions(self.expired), self.b.positions()
         diffs = {s: {"expected": e, "actual": act.get(s, 0.0)} for s, e in exp.items()
                  if act.get(s, 0.0) != e}
         unknown = {s: q for s, q in act.items() if s not in exp}
         if diffs or unknown:
             self.ev("reconcile_mismatch", {"diffs": diffs, "unknown_symbols": unknown})
         gone = {s for s, d in diffs.items() if s != "SPY" and exp[s] < 0 and d["actual"] > exp[s]}
-        hit = [t for t in self.led.open_tranches() if {t.fly.short_call, t.fly.short_put} & gone]
+        hit = [t for t in self.live_open() if {t.fly.short_call, t.fly.short_put} & gone]
         if not (hit and "SPY" in diffs):  # not explained by a missing short option: report only
             if diffs or unknown:
                 self.notify(f"fwd: reconcile mismatch {sorted(diffs)} unknown={sorted(unknown)}")
@@ -198,9 +133,9 @@ class _Day:
 
     def plan_exits(self) -> list[dict]:
         out = []
-        for t in self.led.open_tranches():
+        for t in self.live_open():
             if len(self.b.sessions(t.entry_date + ONE, self.today)) >= HOLD:
-                out.append({"kind": "exit", "book": t.book, "t": t, "qty": t.contracts,
+                out.append({"kind": "exit", "book": t.book, "t": t, "qty": t.remaining,
                             "cid": f"{ORDER_PREFIX[t.book]}{self.today}-close-{t.id}"})
         return out
 
@@ -208,6 +143,7 @@ class _Day:
         today, b = self.today, self.b
         sig = self.prev_session(today)
         self.missed(last)
+        self.expire_past()
         self.reconcile()
         exits = self.plan_exits()
         acct = b.account()
@@ -290,66 +226,14 @@ class _Day:
                                "net_credit": credit, "cid": f"{ORDER_PREFIX[bk]}{self.today}-open"})
         return orders
 
-    def execute(self, orders, fly, credit, sig, w) -> None:
-        b, today = self.b, self.today
-        if not orders:
-            return
-        b.sleep_until(_at(today, ENTRY_SUBMIT_ET))
-        for o in orders:
-            if self.late():
-                o["id"], o["late"] = None, True
-                if o["kind"] == "entry":
-                    self.rec(o["book"], sig, o["weight"], o["qty"], "skipped", "late")
-                else:
-                    self.ev("late_skip", {"what": "exit", "tranche": o["t"].id})
-                continue
-            o["id"] = self.submit(b.submit_mleg, o["legs"], o["qty"], o["net_credit"], cid=o["cid"])
-        live = [o for o in orders if o["id"]]
-        cutoff = _at(today, ENTRY_CANCEL_ET)
-        while live and b.now() < cutoff:
-            live = [o for o in live if (st := b.order(o["id"])).filled_qty < o["qty"]
-                    and st.status not in TERMINAL]
-            if live:
-                b.sleep_until(min(b.now() + timedelta(seconds=30), cutoff))
-        for o in live:
-            b.cancel(o["id"])
-        for o in orders:
-            st = self.settled(o["id"]) if o["id"] else None
-            o["filled"] = st.filled_qty if st else 0
-            o["fill_price"] = st.filled_avg_price if st else None
-            if not o.get("late"):
-                (self.settle_entry if o["kind"] == "entry" else self.settle_exit)(o, st, fly, credit, sig)
-
-    def settle_entry(self, o, st, fly, credit, sig) -> None:
-        bk, n, f = o["book"], o["qty"], o["filled"]
-        if f > 0:
-            self.led.add_tranche(bk, sig, self.today, fly, f, st.filled_avg_price or credit, credit, o["id"])
-        status = "unfilled" if f == 0 else "filled" if f >= n else "partial"
-        self.s["books"][bk] = status
-        if o["id"]:
-            self.led.record_entry_if_absent(bk, self.today, sig, o["weight"], f if f else n, status,
-                                            "unfilled" if f == 0 else None)
-        else:
-            self.s["books"][bk] = "duplicate_order"
-
-    def settle_exit(self, o, st, *_) -> None:
-        t, f = o["t"], o["filled"]
-        if f >= o["qty"]:
-            self.led.close_tranche(t.id, self.today, st.filled_avg_price or o["debit"] or 0.0, o["id"])
-        elif f > 0:
-            self.ev("exit_partial", {"tranche": t.id, "filled": f, "of": o["qty"]})
-            self.notify(f"fwd: partial exit tranche {t.id} ({f}/{o['qty']}); needs manual action")
-        elif o["id"]:
-            self.ev("exit_unfilled", {"tranche": t.id})
-
     def hedge(self) -> None:
         today = self.today
         spot = self.b.spy_price()
-        tr = self.led.open_tranches()
+        tr = self.live_open()
         q = self.b.quotes(sorted({s for t in tr for s in t.fly.symbols()}))
         for bk in BOOKS:
             try:
-                target = -round(sum(t.contracts * fly_delta(t.fly, q, spot, today)
+                target = -round(sum(t.remaining * fly_delta(t.fly, q, spot, today)
                                     for t in tr if t.book == bk))
             except ValueError as e:
                 self.ev("hedge_skipped", {"book": bk, "error": str(e)})
@@ -363,10 +247,13 @@ class _Day:
 
 def run_day(broker: Broker, ledger: Ledger, model: HarModel,
             inputs: Callable[[], tuple[pd.Series, pd.Series]], out_dir: Path, git_rev: str,
-            dry_run: bool = False, notify: Callable[[str], None] = notify_mac) -> dict:
+            dry_run: bool = False, notify: Callable[[str], None] = notify_mac,
+            meta: dict | None = None) -> dict:
+    """meta: provenance recorded in the run JSON (git dirty flag, code hashes) next to git_rev."""
     now = broker.now()
     today = now.date()
     d = _Day(broker, ledger, today, out_dir, dry_run, notify)
+    d.s["meta"] = {"git_rev": git_rev, **(meta or {})}
     sess = broker.session(today)
     if sess is None:
         return d.finish("closed")
@@ -392,6 +279,7 @@ def run_day(broker: Broker, ledger: Ledger, model: HarModel,
         ledger.finish_run(today, "dry_run" if dry_run else "error")
         notify(f"fwd run {today} failed: {e!r}")
         d.finish("error", overwrite=True)
+        e.fwd_logged = True  # the CLI wrapper must not notify or overwrite this record again
         raise
     ledger.finish_run(today, "dry_run" if dry_run else "done")
     return d.finish("dry_run" if dry_run else "done", overwrite=True)

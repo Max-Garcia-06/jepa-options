@@ -136,3 +136,49 @@ def test_read_accessors(L):
     assert list(L.runs()["status"]) == ["done"]
     assert L.events("exit_partial") == [{"date": d1, "kind": "exit_partial", "detail": {"x": 1}}]
     assert L.events("nope") == []
+
+
+def test_partial_exits_accumulate_and_finish_with_weighted_debit(L):
+    tid = L.add_tranche("har", d0, d1, FLY, 10, 16.5, 16.6, "o1")
+    L.add_exit_closed(tid, 6, 16.0, "x1")
+    t = L.open_tranches()[0]
+    assert (t.exit_closed, t.remaining, t.exit_order_id) == (6, 4, "x1")
+    assert L.expected_positions()["C680"] == -4
+    L.add_exit_closed(tid, 4, 7.0, "x2")
+    L.finish_exit(tid, d2, "x2")
+    row = L._db.execute("SELECT status, exit_date, exit_debit FROM tranches").fetchone()
+    assert (row[0], row[1]) == ("closed", d2.isoformat()) and row[2] == pytest.approx(12.4)
+    assert L.expected_positions() == {"SPY": 0}
+
+
+def test_unknown_partial_exit_price_makes_debit_unknown(L):
+    tid = L.add_tranche("har", d0, d1, FLY, 4, 16.5, 16.6, "o1")
+    L.add_exit_closed(tid, 1, 5.0, "x1")
+    L.add_exit_closed(tid, 3, None, "x2")
+    L.finish_exit(tid, d2, "x2")
+    assert L._db.execute("SELECT exit_debit FROM tranches").fetchone()[0] is None
+
+
+def test_expire_tranche_excludes_everywhere(L):
+    a = L.add_tranche("har", d0, d1, FLY, 3, 10.0, 10.1, "o1")
+    b = L.add_tranche("har", d0, d1, FLY, 2, 10.0, 10.1, "o2")
+    L.assign_tranche(b, ["C680"])
+    L.expire_tranche(a)
+    L.expire_tranche(b)
+    assert L.open_tranches() == [] and L.pending_assigned() == []
+    assert L.expected_positions() == {"SPY": 0}
+    with pytest.raises(KeyError):
+        L.expire_tranche(a)  # no longer open or assigned
+    assert [t.status for t in L.all_tranches()] == ["expired", "expired"]
+
+
+def test_expected_positions_exclude(L):
+    a = L.add_tranche("har", d0, d1, FLY, 3, 10.0, 10.1, "o1")
+    assert L.expected_positions({a}) == {"SPY": 0}
+
+
+def test_booked_order_lookups(L):
+    L.add_tranche("har", d0, d1, FLY, 3, 10.0, 10.1, "o1")
+    L.add_hedge(d1, "har", 5, 600.0, "h1")
+    assert L.entry_order_booked("o1") and not L.entry_order_booked("o2")
+    assert L.hedge_booked("h1") and not L.hedge_booked("h2")

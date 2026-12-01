@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -353,16 +354,156 @@ def test_error_notifies_and_marks_run(env):
     assert js["status"] == "error" and "spy down" in js["error"]
 
 
-def test_duplicate_order_not_reentered(env):
+def test_duplicate_order_is_adopted_and_booked(env):
     b, led, _, notes = env
     fly = fly600(b)
-    b.submit_mleg(fly.legs(True), 10, 16.0, "as-2026-12-01-open")  # left over from a crashed run
-    b.fill = "full"
+    b.submit_mleg(fly.legs(True), 10, 16.0, "as-2026-12-01-open")  # left over from a crashed run, filled
     go(env)
-    assert [t.book for t in led.open_tranches()] == ["har"]
-    assert ("always_short", "2026-12-01") not in entries(led)
-    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='duplicate_order'").fetchone()[0] == 1
+    assert sorted(t.book for t in led.open_tranches()) == ["always_short", "har"]
+    as_t = [t for t in led.open_tranches() if t.book == "always_short"][0]
+    assert as_t.contracts == 10 and as_t.entry_order_id == "fake-1" and as_t.credit == pytest.approx(16.0)
+    assert entries(led)[("always_short", "2026-12-01")][0] == "filled"
+    ev = led._db.execute("SELECT detail_json FROM events WHERE kind='duplicate_order'").fetchall()
+    assert len(ev) == 1 and json.loads(ev[0][0])["adopted"] is True
     assert any("duplicate" in n for n in notes)
+    assert len([o for o in b.submitted if o["client_order_id"] == "as-2026-12-01-open"]) == 1
+
+
+def test_duplicate_order_already_booked_is_not_double_counted(env):
+    b, led, *_ = env
+    fly = seed_tranche(b, led, n=10)
+    b.fill_next = 6  # a crashed run sent the exit, it part-filled, and the fill was booked
+    b.submit_mleg(fly.legs(False), 10, -16.0, "as-2026-12-01-close-1")
+    led.add_exit_closed(1, 6, 16.0, "fake-1")
+    go(env)
+    assert led._db.execute("SELECT exit_closed_qty FROM tranches WHERE id=1").fetchone()[0] == 6
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='already_booked'").fetchone()[0] == 1
+
+
+def test_one_order_error_does_not_abort_the_batch(env):
+    b, led, _, notes = env
+    orig = b.submit_mleg
+
+    def flaky(legs, qty, nc, cid):
+        if cid.startswith("as-"):
+            raise RuntimeError("insufficient options buying power")
+        return orig(legs, qty, nc, cid)
+    b.submit_mleg = flaky
+    s = go(env)
+    assert s["status"] == "done"
+    assert [t.book for t in led.open_tranches()] == ["har"]
+    assert ("always_short", "2026-12-01") not in entries(led) and entries(led)[("har", "2026-12-01")][0] == "filled"
+    assert s["books"]["always_short"] == "no_order"
+    ev = led._db.execute("SELECT detail_json FROM events WHERE kind='order_error'").fetchall()
+    assert len(ev) == 1 and "as-2026-12-01-open" in ev[0][0]
+    assert any("as-2026-12-01-open" in n for n in notes)
+    assert led.hedge_shares("har") != 0  # hedging still ran
+
+
+def test_exit_error_does_not_block_entries(env):
+    b, led, *_ = env
+    seed_tranche(b, led)
+    orig = b.submit_mleg
+
+    def flaky(legs, qty, nc, cid):
+        if "-close-" in cid:
+            raise RuntimeError("500")
+        return orig(legs, qty, nc, cid)
+    b.submit_mleg = flaky
+    assert go(env)["status"] == "done"
+    assert led._db.execute("SELECT status FROM tranches WHERE id=1").fetchone()[0] == "open"
+    assert {t.book for t in led.open_tranches() if t.id > 1} == {"always_short", "har"}
+
+
+def test_settle_error_on_one_order_does_not_stop_the_other(env):
+    b, led, _, notes = env
+    orig = b.order
+
+    def flaky(oid):
+        if oid == "fake-1":
+            raise RuntimeError("timeout")
+        return orig(oid)
+    b.order = flaky
+    s = go(env)
+    assert s["status"] == "done"
+    assert [t.book for t in led.open_tranches()] == ["har"]
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='order_error'").fetchone()[0] >= 1
+
+
+def test_partial_exit_retries_only_the_remainder(env):
+    b, led, *_ = env
+    fly = seed_tranche(b, led, n=10)
+    b.fill_next = 6  # first order of day 1 is the exit; fill price is the mid (16.0)
+    go(env)
+    row = led._db.execute("SELECT status, exit_closed_qty FROM tranches WHERE id=1").fetchone()
+    assert (row[0], row[1]) == ("open", 6)
+    assert led.expected_positions()[fly.long_call] == 4 + 50  # remainder + day-1 entries (10 + 40)
+    nz = lambda d: {k: v for k, v in d.items() if v}  # noqa: E731
+    assert nz(led.expected_positions()) == nz(b.positions())
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='exit_partial'").fetchone()[0] == 1
+    b.clock = datetime(2026, 12, 2, 15, 40, tzinfo=ET)
+    orig = b.submit_mleg
+    b.submit_mleg = lambda legs, qty, nc, cid: orig(legs, qty, -7.0 if "-close-" in cid else nc, cid)
+    go(env, inputs=mk_inputs(date(2026, 12, 1)))
+    cl = [o for o in b.submitted if o.get("client_order_id") == "as-2026-12-02-close-1"]
+    assert len(cl) == 1 and cl[0]["qty"] == 4  # never the original 10
+    row = led._db.execute("SELECT status, exit_date, exit_debit FROM tranches WHERE id=1").fetchone()
+    assert (row[0], row[1]) == ("closed", "2026-12-02")
+    assert row[2] == pytest.approx((6 * 16.0 + 4 * 7.0) / 10)
+    assert nz(led.expected_positions()) == nz(b.positions())  # no reversed position left behind
+
+
+def test_partial_exit_does_not_look_like_assignment(env):
+    b, led, *_ = env
+    seed_tranche(b, led, n=10)
+    b.fill_next = 6
+    go(env)
+    b.clock = datetime(2026, 12, 2, 15, 40, tzinfo=ET)
+    go(env, inputs=mk_inputs(date(2026, 12, 1)))
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind IN ('assignment','reconcile_mismatch')"
+                           ).fetchone()[0] == 0
+
+
+def expired_fly(b, expiry):
+    return replace(fly600(b), expiry=expiry)
+
+
+def test_tranches_at_or_past_expiry_are_never_traded(env):
+    b, led, _, notes = env
+    for exp, entry in ((date(2026, 11, 30), date(2026, 10, 30)), (TODAY, date(2026, 11, 2))):
+        led.add_tranche("always_short", date(2026, 10, 29), entry, expired_fly(b, exp), 5, 16.0, 16.0, "old")
+    led.add_tranche("har", date(2026, 10, 29), date(2026, 11, 2), expired_fly(b, date(2026, 12, 1)), 3, 16.0, 16.0, "old")
+    led.assign_tranche(3, ["x"])  # assigned-pending past expiry too
+    s = go(env)
+    assert s["status"] == "done"
+    st = {r[0]: r[1] for r in led._db.execute("SELECT id, status FROM tranches WHERE id<=3")}
+    assert st == {1: "expired", 2: "expired", 3: "expired"}
+    sent = [o["client_order_id"] for o in b.submitted if o["kind"] == "mleg"]
+    assert sent == ["as-2026-12-01-open", "har-2026-12-01-open"]  # no close and no assign-close orders
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='expired_open'").fetchone()[0] == 3
+    assert len([n for n in notes if "expiry" in n]) == 3
+    assert {t.id for t in led.open_tranches()} == {4, 5} and led.pending_assigned() == []
+    assert not [k for k in led.expected_positions() if k.startswith("SPY2612") and k.endswith("00540000")]
+    assert entries(led)[("har", "2026-12-01")][0] == "filled"  # the run kept going, books still entered
+
+
+def test_expired_tranche_in_dry_run_is_excluded_without_writes(env):
+    b, led, *_ = env
+    led.add_tranche("always_short", date(2026, 10, 29), date(2026, 11, 2), expired_fly(b, TODAY), 5, 16.0, 16.0, "old")
+    s = go(env, dry_run=True)
+    assert s["status"] == "dry_run" and b.submitted == []
+    assert [e["kind"] for e in s["events"]].count("expired_open") == 1
+    assert led._db.execute("SELECT status FROM tranches WHERE id=1").fetchone()[0] == "open"  # nothing written
+    assert [o["kind"] for o in s["orders"]].count("exit") == 0
+
+
+def test_hedge_uses_remaining_contracts_after_partial_exit(env):
+    b, led, *_ = env
+    seed_tranche(b, led, n=10, entry=date(2026, 11, 20))  # not due for exit
+    led.add_exit_closed(1, 6, 16.0, "x")  # 4 still held, plus today's 10 contracts
+    go(env)
+    d = fly_delta(fly600(b), b.quote_map, 600.0, TODAY)
+    assert led.hedge_shares("always_short") == -round(14 * d) != -round(20 * d)
 
 
 def test_hedge_skipped_on_bad_quote_keeps_shares(env):
