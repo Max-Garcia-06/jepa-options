@@ -113,8 +113,16 @@ class _Day:
             return
         for t in hit:
             self.led.flag_tranche(t.id, "assigned")
-        if qty:
-            self.submit(self.b.submit_stock, qty, cid=f"fwd-{self.today}-assign")
+        # Keep the ledger's SPY equal to the account: book the shares delivered by assignment
+        # (actual - expected, at spot) and the offsetting trade, both under the owning book.
+        book, spot = hit[0].book, self.b.spy_price()
+        delivered = int(round(act.get("SPY", 0.0) - exp["SPY"]))
+        if delivered:
+            self.led.add_hedge(self.today, book, delivered, spot, None)
+        oid = self.submit(self.b.submit_stock, qty, cid=f"fwd-{self.today}-assign") if qty else None
+        f = self.b.order(oid).filled_qty if oid else 0
+        if f:
+            self.led.add_hedge(self.today, book, int(f if qty > 0 else -f), spot, oid)
 
     def plan_exits(self) -> list[dict]:
         out = []

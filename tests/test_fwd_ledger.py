@@ -106,3 +106,12 @@ def test_ledger_persists_across_reopen(tmp_path):
     assert b.entry_exists("har", d1)
     assert b.open_tranches()[0].fly == FLY
     assert b.hedge_shares("har") == 5
+
+
+def test_last_run_date_counts_only_done(tmp_path):
+    led = Ledger(tmp_path / "l.db")
+    assert led.last_run_date() is None
+    for d, st in ((date(2026, 11, 2), "done"), (date(2026, 11, 3), "dry_run"), (date(2026, 11, 4), "error")):
+        led.start_run(d, "x")
+        led.finish_run(d, st)
+    assert led.last_run_date() == date(2026, 11, 2)

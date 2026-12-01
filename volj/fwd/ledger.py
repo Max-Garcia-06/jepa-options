@@ -200,7 +200,7 @@ class Ledger:
         self._write("UPDATE runs SET status=? WHERE date=?", (status, _iso(date)))
 
     def last_run_date(self) -> date | None:
-        r = self._db.execute("SELECT MAX(date) FROM runs").fetchone()
+        r = self._db.execute("SELECT MAX(date) FROM runs WHERE status='done'").fetchone()
         return _d(r[0])
 
     # reconciliation
