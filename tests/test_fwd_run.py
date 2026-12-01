@@ -1,0 +1,337 @@
+import json
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tests.fwd_fakes import ET, FakeBroker
+from volj.fwd.broker import Contract, Quote, Session
+from volj.fwd.contracts import fly_delta, pick_fly
+from volj.fwd.ledger import Ledger
+from volj.fwd.run import run_day
+from volj.fwd.signal import HarModel
+
+TODAY = date(2026, 12, 1)
+EXPIRY = date(2026, 12, 31)
+MODEL = HarModel(0.0, (0.0, 0.0, 0.0), 0.04, 0.0)  # VIX 20 -> w = 1.0 -> 40 flies
+
+
+def sym(k, kind, exp=EXPIRY):
+    return f"SPY{exp:%y%m%d}{kind[0].upper()}{int(k * 1000):08d}"
+
+
+def mk_broker(today=TODAY, hm=(15, 40)):
+    b = FakeBroker(datetime(today.year, today.month, today.day, *hm, tzinfo=ET))
+    d = date(2026, 10, 1)
+    while d <= date(2027, 1, 31):
+        if d.weekday() < 5:
+            b.calendar[d] = Session(datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET),
+                                    datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET))
+        d += timedelta(days=1)
+    b.set_account(100_000.0, 500_000.0)
+    for k in range(540, 661):
+        for kind in ("call", "put"):
+            b.contracts.append(Contract(sym(k, kind), EXPIRY, float(k), kind))
+    for c in b.contracts:
+        wing = c.strike in (570.0, 630.0)
+        b.quote_map[c.symbol] = Quote(1.9, 2.1) if wing else Quote(9.9, 10.1)
+    return b
+
+
+def mk_inputs(end=date(2026, 11, 30)):
+    idx = pd.bdate_range(end=pd.Timestamp(end), periods=400)
+    rng = np.random.default_rng(0)
+    spx = pd.Series(4000 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx)))), idx)
+    vix = pd.Series(20.0, idx)
+    return lambda: (spx, vix)
+
+
+@pytest.fixture
+def env(tmp_path):
+    b = mk_broker()
+    led = Ledger(tmp_path / "led.db")
+    notes: list[str] = []
+    yield b, led, tmp_path, notes
+    led.close()
+
+
+def go(env, inputs=None, **kw):
+    b, led, tmp, notes = env
+    return run_day(b, led, MODEL, inputs or mk_inputs(), tmp / "out", "rev", notify=notes.append, **kw)
+
+
+def entries(led):
+    return {(r["book"], r["entry_date"]): (r["status"], r["reason"], r["contracts"])
+            for r in led._db.execute("SELECT * FROM entries")}
+
+
+def fly600(b):
+    return pick_fly(b.contracts, EXPIRY, 600.0)
+
+
+def test_normal_day_enters_both_books_and_hedges(env):
+    b, led, tmp, _ = env
+    s = go(env)
+    assert s["status"] == "done"
+    ids = [o["client_order_id"] for o in b.submitted if o["kind"] == "mleg"]
+    assert ids == ["as-2026-12-01-open", "har-2026-12-01-open"]
+    assert [o["qty"] for o in b.submitted if o["kind"] == "mleg"] == [10, 40]
+    assert {t.book: t.contracts for t in led.open_tranches()} == {"always_short": 10, "har": 40}
+    assert entries(led)[("har", "2026-12-01")][0] == "filled"
+    assert led._db.execute("SELECT signal_date FROM shadow").fetchone()[0] == "2026-11-30"
+    q = b.quote_map
+    for bk, n in (("always_short", 10), ("har", 40)):
+        want = -round(n * fly_delta(fly600(b), q, 600.0, TODAY))
+        assert led.hedge_shares(bk) == want
+    assert want != 0
+    assert json.loads((tmp / "out" / "runs" / "2026-12-01.json").read_text())["status"] == "done"
+    assert led.last_run_date() == TODAY
+    assert not [k for k in entries(led) if k[1] != "2026-12-01"]  # first run ever: nothing missed
+
+
+def test_rerun_same_day_is_noop(env):
+    b, *_ = env
+    go(env)
+    n = len(b.submitted)
+    assert go(env)["status"] == "already_ran"
+    assert len(b.submitted) == n
+
+
+def test_partial_fill_records_filled_qty(env):
+    b, led, *_ = env
+    b.fill_next = 3
+    go(env)
+    t = [t for t in led.open_tranches() if t.book == "always_short"][0]
+    assert t.contracts == 3 and t.credit == pytest.approx(16.0)
+    assert entries(led)[("always_short", "2026-12-01")] == ("partial", None, 3)
+
+
+def test_unfilled_entry_logged(env):
+    b, led, *_ = env
+    b.fill = "none"
+    go(env)
+    assert led.open_tranches() == []
+    assert entries(led)[("always_short", "2026-12-01")][:2] == ("unfilled", "unfilled")
+    assert all(o["canceled"] for o in b._orders.values())
+
+
+def test_late_fill_before_cancel_is_recorded(env):
+    b, led, *_ = env
+    b.fill_next = "none"
+    b.fill_on_poll = (2, "full")
+    go(env)
+    assert {t.book: t.contracts for t in led.open_tranches()}["always_short"] == 10
+
+
+def test_bad_quote_skips_with_no_quote(env):
+    b, led, *_ = env
+    b.quote_map[fly600(b).long_call] = Quote(0.0, 0.1)
+    go(env)
+    assert b.submitted == []
+    assert entries(led)[("always_short", "2026-12-01")][:2] == ("skipped", "no_quote")
+    assert entries(led)[("har", "2026-12-01")][:2] == ("skipped", "no_quote")
+    assert led._db.execute("SELECT COUNT(*) FROM shadow").fetchone()[0] == 1
+
+
+def test_no_contract_skips(env):
+    b, led, *_ = env
+    b.contracts.clear()
+    go(env)
+    assert entries(led)[("har", "2026-12-01")][:2] == ("skipped", "no_contract")
+
+
+def test_late_run_places_no_orders(env):
+    b, led, *_ = env
+    b.clock = b.clock.replace(hour=15, minute=59)
+    assert go(env)["status"] == "late"
+    assert b.submitted == []
+    assert {v[:2] for v in entries(led).values()} == {("skipped", "late")}
+    assert len(entries(led)) == 2
+
+
+def test_too_early_run_is_late(env):
+    b, led, *_ = env
+    b.clock = b.clock.replace(hour=15, minute=34)
+    assert go(env)["status"] == "late"
+
+
+def test_early_close_day_skips(env):
+    b, led, *_ = env
+    b.calendar[TODAY] = Session(b.calendar[TODAY].open, b.calendar[TODAY].close.replace(hour=13))
+    assert go(env)["status"] == "early_close"
+    assert b.submitted == []
+    assert {v[:2] for v in entries(led).values()} == {("skipped", "early_close")}
+
+
+def test_closed_day_returns_closed(env):
+    b, led, *_ = env
+    del b.calendar[TODAY]
+    assert go(env)["status"] == "closed"
+    assert led.last_run_date() is None
+
+
+def test_skip_then_rerun_never_raises(env):
+    b, *_ = env
+    b.clock = b.clock.replace(hour=15, minute=59)
+    go(env)
+    go(env)
+
+
+def test_missed_days_logged(env):
+    b, led, *_ = env
+    led.start_run(date(2026, 11, 30), "x")
+    led.finish_run(date(2026, 11, 30), "done")
+    b.clock = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
+    go(env, inputs=mk_inputs(date(2026, 12, 2)))
+    e = entries(led)
+    for d in ("2026-12-01", "2026-12-02"):
+        for bk in ("always_short", "har"):
+            assert e[(bk, d)][:2] == ("skipped", "missed")
+    assert led._db.execute("SELECT signal_date FROM entries WHERE entry_date='2026-12-02' LIMIT 1"
+                           ).fetchone()[0] == "2026-12-01"
+    assert e[("har", "2026-12-03")][1] == "no_contract"  # only 20 sessions to the 12-31 expiry
+
+
+def test_stale_input_only_skips_har(env):
+    led = env[1]
+    go(env, inputs=mk_inputs(date(2026, 11, 27)))
+    e = entries(led)
+    assert e[("har", "2026-12-01")][:2] == ("skipped", "stale_input")
+    assert e[("always_short", "2026-12-01")][0] == "filled"
+
+
+def test_insufficient_bp_skips(env):
+    b, led, *_ = env
+    b.set_account(100_000.0, 20_000.0)
+    go(env)
+    assert b.submitted == []
+    assert entries(led)[("always_short", "2026-12-01")][:2] == ("skipped", "insufficient_bp")
+
+
+def test_zero_contracts(env):
+    b, led, *_ = env
+    b.fill = "full"
+    r = run_day(b, led, HarModel(0.0, (0, 0, 0), 1e9, 0.0), mk_inputs(), env[2] / "out", "r",
+                notify=env[3].append)
+    assert entries(led)[("har", "2026-12-01")][:2] == ("zero", "zero_contracts")
+    assert r["status"] == "done"
+
+
+def seed_tranche(b, led, book="always_short", n=5, entry=date(2026, 11, 2)):
+    fly = fly600(b)
+    led.add_tranche(book, date(2026, 10, 30), entry, fly, n, 16.0, 16.0, "old")
+    for s, sign in zip(fly.symbols(), (-1, -1, 1, 1)):
+        b._pos[s] = b._pos.get(s, 0.0) + sign * n
+    return fly
+
+
+def test_exit_after_21_sessions(env):
+    b, led, *_ = env
+    fly = seed_tranche(b, led)
+    go(env)
+    ex = [o for o in b.submitted if o.get("client_order_id", "").startswith("as-2026-12-01-close-")]
+    assert len(ex) == 1
+    assert ex[0]["client_order_id"] == "as-2026-12-01-close-1"
+    assert [(lg.symbol, lg.side) for lg in ex[0]["legs"]] == [
+        (fly.short_call, "buy"), (fly.short_put, "buy"), (fly.long_call, "sell"), (fly.long_put, "sell")]
+    assert ex[0]["net_credit"] == pytest.approx(-16.0)
+    closed = led._db.execute("SELECT status, exit_debit FROM tranches WHERE id=1").fetchone()
+    assert (closed[0], closed[1]) == ("closed", pytest.approx(16.0))
+
+
+def test_no_exit_before_hold(env):
+    b, led, *_ = env
+    seed_tranche(b, led, entry=date(2026, 11, 3))
+    go(env)
+    assert not [o for o in b.submitted if "-close-" in o.get("client_order_id", "")]
+
+
+def test_exit_unfilled_stays_open(env):
+    b, led, *_ = env
+    seed_tranche(b, led)
+    b.fill_next = "none"  # first submitted order is the exit
+    go(env)
+    assert led._db.execute("SELECT status FROM tranches WHERE id=1").fetchone()[0] == "open"
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='exit_unfilled'").fetchone()[0] == 1
+
+
+def test_refuses_non_paper_account(env):
+    b, led, *_ = env
+    b.set_account(1.0, 1.0, is_paper=False)
+    with pytest.raises(RuntimeError, match="not a paper account"):
+        go(env)
+    assert b.submitted == []
+
+
+def test_reconcile_ignores_unknown_symbols(env):
+    b, led, *_ = env
+    b._pos["SPY261130C00950000"] = 3.0
+    go(env)
+    assert not [o for o in b.submitted if o["kind"] == "mleg"
+                and any(lg.symbol == "SPY261130C00950000" for lg in o["legs"])]
+    ev = led._db.execute("SELECT detail_json FROM events WHERE kind='reconcile_mismatch'").fetchone()
+    assert "SPY261130C00950000" in ev[0]
+
+
+def test_assignment_flags_tranche_and_rebalances_stock(env):
+    b, led, _, notes = env
+    fly = seed_tranche(b, led, entry=date(2026, 11, 20))
+    led.add_hedge(date(2026, 11, 20), "always_short", 50, 600.0, None)
+    b._pos[fly.short_call] = 0.0
+    del b._pos[fly.short_call]
+    b._pos["SPY"] = -500.0
+    go(env)
+    assert led._db.execute("SELECT status FROM tranches WHERE id=1").fetchone()[0] == "assigned"
+    ev = led._db.execute("SELECT detail_json FROM events WHERE kind='assignment'").fetchone()
+    assert json.loads(ev[0])["spy_trade"] == 550
+    st = [o for o in b.submitted if o["kind"] == "stock"]
+    assert st[0]["qty"] == 550 and st[0]["client_order_id"] == "fwd-2026-12-01-assign"
+    assert any("assignment" in n for n in notes)
+
+
+def test_dry_run_places_nothing(env):
+    b, led, tmp, _ = env
+    seed_tranche(b, led)
+    s = go(env, dry_run=True)
+    assert s["status"] == "dry_run" and b.submitted == []
+    assert [o["kind"] for o in s["orders"]].count("entry") == 2
+    assert entries(led) == {}
+    assert led._db.execute("SELECT COUNT(*) FROM shadow").fetchone()[0] == 0
+    assert led._db.execute("SELECT status FROM runs").fetchone()[0] == "dry_run"
+    assert go(env)["status"] == "done"  # a dry run never blocks the real run
+
+
+def test_error_notifies_and_marks_run(env):
+    b, led, _, notes = env
+
+    def boom():
+        raise RuntimeError("spy down")
+    b.spy_price = boom
+    with pytest.raises(RuntimeError, match="spy down"):
+        go(env)
+    assert notes and "spy down" in notes[0]
+    assert led._db.execute("SELECT status FROM runs").fetchone()[0] == "error"
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='error'").fetchone()[0] == 1
+
+
+def test_duplicate_order_not_reentered(env):
+    b, led, _, notes = env
+    fly = fly600(b)
+    b.submit_mleg(fly.legs(True), 10, 16.0, "as-2026-12-01-open")  # left over from a crashed run
+    b.fill = "full"
+    go(env)
+    assert [t.book for t in led.open_tranches()] == ["har"]
+    assert ("always_short", "2026-12-01") not in entries(led)
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='duplicate_order'").fetchone()[0] == 1
+    assert any("duplicate" in n for n in notes)
+
+
+def test_hedge_skipped_on_bad_quote_keeps_shares(env):
+    b, led, *_ = env
+    seed_tranche(b, led, entry=date(2026, 11, 20))
+    led.add_hedge(date(2026, 11, 20), "always_short", 7, 600.0, None)
+    b.quote_map[fly600(b).short_call] = Quote(0.0, 0.0)
+    go(env)
+    assert led.hedge_shares("always_short") == 7
+    assert led._db.execute("SELECT COUNT(*) FROM events WHERE kind='hedge_skipped'").fetchone()[0] >= 1

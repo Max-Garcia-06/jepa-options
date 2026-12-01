@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from volj.fwd.broker import Account, Contract, Leg, OrderState, Quote, Session
+from volj.fwd.broker import Account, Contract, DuplicateOrder, Leg, OrderState, Quote, Session
 
 ET = ZoneInfo("America/New_York")
 
@@ -25,6 +25,7 @@ class FakeBroker:
         self.submitted: list[dict] = []
         self._orders: dict[str, dict] = {}
         self._pos: dict[str, float] = {}
+        self._client_ids: set[str] = set()
 
     # --- clock / calendar ---
     def now(self) -> datetime:
@@ -72,6 +73,9 @@ class FakeBroker:
         return f
 
     def _new_order(self, qty: int, price, effects: dict[str, float], rec: dict) -> str:
+        if rec["client_order_id"] in self._client_ids:
+            raise DuplicateOrder(f"client_order_id {rec['client_order_id']} must be unique")
+        self._client_ids.add(rec["client_order_id"])
         oid = f"fake-{len(self.submitted) + 1}"
         self.submitted.append({"id": oid, **rec})
         self._orders[oid] = {"qty": qty, "fill": self._take_fill(), "price": price,
@@ -118,7 +122,8 @@ class FakeBroker:
             status = "partially_filled"
         else:
             status = "new"
-        return OrderState(status, o["filled"], o["price"] if o["filled"] > 0 else None)
+        price = None if o["filled"] == 0 or o["price"] is None else abs(o["price"])
+        return OrderState(status, o["filled"], price)
 
     def cancel(self, order_id: str) -> None:
         o = self._orders[order_id]

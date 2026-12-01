@@ -36,6 +36,14 @@ log = logging.getLogger(__name__)
 EXPECTED_CREDIT_SIGN = -1
 
 
+class DuplicateOrder(Exception):
+    """The broker rejected a client_order_id it has already seen (deterministic ids => rerun guard)."""
+
+
+def _is_duplicate(err: APIError) -> bool:
+    return err.status_code in (409, 422) and "client_order_id" in str(err).lower()
+
+
 @dataclass(frozen=True)
 class Session:
     open: datetime
@@ -199,14 +207,20 @@ class AlpacaBroker:
 
     def submit_mleg(self, legs: list[Leg], qty: int, net_credit: float | None,
                     client_order_id: str) -> str:
-        o = self._trading.submit_order(alpaca_mleg_request(legs, qty, net_credit, client_order_id))
-        return str(o.id)
+        return self._submit(alpaca_mleg_request(legs, qty, net_credit, client_order_id))
+
+    def _submit(self, req) -> str:
+        try:
+            return str(self._trading.submit_order(req).id)
+        except APIError as err:
+            if _is_duplicate(err):
+                raise DuplicateOrder(str(err)) from err
+            raise
 
     def submit_stock(self, qty: int, client_order_id: str) -> str:
-        o = self._trading.submit_order(MarketOrderRequest(
+        return self._submit(MarketOrderRequest(
             symbol="SPY", qty=abs(qty), side=OrderSide.BUY if qty > 0 else OrderSide.SELL,
             type=OrderType.MARKET, time_in_force=TimeInForce.DAY, client_order_id=client_order_id))
-        return str(o.id)
 
     def order(self, order_id: str) -> OrderState:
         return order_state_from_alpaca(self._trading.get_order_by_id(order_id))
