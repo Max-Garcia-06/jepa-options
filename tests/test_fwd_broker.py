@@ -72,3 +72,12 @@ def test_alpaca_broker_reports_paper_and_non_paper(monkeypatch):
     b._trading._base_url = "https://api.alpaca.markets"
     acct = b.account()
     assert acct.is_paper is False and acct.equity == 1000.0 and acct.options_bp == 500.0
+
+
+def test_mleg_negative_fill_price_becomes_positive():
+    from types import SimpleNamespace as NS
+    o = NS(status=NS(value="filled"), filled_qty="3", filled_avg_price="-2.45",
+           order_class=NS(value="mleg"))
+    assert brk.order_state_from_alpaca(o) == OrderState("filled", 3, 2.45)
+    o2 = NS(status="new", filled_qty=None, filled_avg_price=None, order_class="mleg")
+    assert brk.order_state_from_alpaca(o2) == OrderState("new", 0, None)

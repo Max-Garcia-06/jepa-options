@@ -71,6 +71,8 @@ class Leg:
 class OrderState:
     status: str  # Alpaca order status strings: new, partially_filled, filled, canceled, expired, rejected
     filled_qty: int
+    # Non-negative magnitude (per-spread price for multi-leg orders); callers infer
+    # credit/debit from the order they placed, never from the sign.
     filled_avg_price: float | None
 
 
@@ -87,7 +89,9 @@ class Broker(Protocol):
     def submit_mleg(self, legs: list[Leg], qty: int, net_credit: float | None,
                     client_order_id: str) -> str: ...
     def submit_stock(self, qty: int, client_order_id: str) -> str: ...
-    def order(self, order_id: str) -> OrderState: ...
+    def order(self, order_id: str) -> OrderState:
+        """filled_avg_price is always a non-negative magnitude (or None if unfilled)."""
+        ...
     def cancel(self, order_id: str) -> None: ...
     def positions(self) -> dict[str, float]: ...
     def daily_bars(self, symbols: list[str], start: date, end: date) -> dict[str, pd.Series]: ...
@@ -109,6 +113,17 @@ def alpaca_mleg_request(legs: list[Leg], qty: int, net_credit: float | None,
         return MarketOrderRequest(type=OrderType.MARKET, **common)
     return LimitOrderRequest(type=OrderType.LIMIT,
                              limit_price=round(EXPECTED_CREDIT_SIGN * net_credit, 2), **common)
+
+
+def order_state_from_alpaca(o) -> OrderState:
+    """Convert an alpaca Order; multi-leg fill prices may be signed (credit < 0), so abs()."""
+    price = o.filled_avg_price
+    if price is not None:
+        price = float(price)
+        if getattr(o.order_class, "value", o.order_class) == "mleg":
+            price = abs(price)
+    return OrderState(status=getattr(o.status, "value", str(o.status)),
+                      filled_qty=int(float(o.filled_qty or 0)), filled_avg_price=price)
 
 
 class AlpacaBroker:
@@ -182,11 +197,7 @@ class AlpacaBroker:
         return str(o.id)
 
     def order(self, order_id: str) -> OrderState:
-        o = self._trading.get_order_by_id(order_id)
-        price = o.filled_avg_price
-        return OrderState(status=getattr(o.status, "value", str(o.status)),
-                          filled_qty=int(float(o.filled_qty or 0)),
-                          filled_avg_price=None if price is None else float(price))
+        return order_state_from_alpaca(self._trading.get_order_by_id(order_id))
 
     def cancel(self, order_id: str) -> None:
         self._trading.cancel_order_by_id(order_id)
