@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pandas as pd
+
 from volj.config_fwd import SKIP_REASONS
 from volj.fwd.contracts import Fly
 
@@ -240,6 +242,41 @@ class Ledger:
     def last_run_date(self) -> date | None:
         r = self._db.execute("SELECT MAX(date) FROM runs WHERE status='done'").fetchone()
         return _d(r[0])
+
+    # read-only accessors (reporting)
+    def all_tranches(self, book: str | None = None) -> list[Tranche]:
+        sql, args = "SELECT * FROM tranches", ()
+        if book is not None:
+            sql, args = sql + " WHERE book=?", (book,)
+        return [self._tranche(r) for r in self._db.execute(sql + " ORDER BY id", args).fetchall()]
+
+    def _frame(self, table: str, date_cols: tuple[str, ...], order: str, book: str | None = None) -> pd.DataFrame:
+        sql, args = f"SELECT * FROM {table}", ()
+        if book is not None:
+            sql, args = sql + " WHERE book=?", (book,)
+        df = pd.read_sql_query(f"{sql} ORDER BY {order}", self._db, params=args)
+        for c in date_cols:
+            df[c] = pd.to_datetime(df[c])
+        return df
+
+    def entries(self, book: str | None = None) -> pd.DataFrame:
+        return self._frame("entries", ("entry_date", "signal_date"), "entry_date, book", book)
+
+    def hedges(self, book: str | None = None) -> pd.DataFrame:
+        return self._frame("hedges", ("date",), "date, rowid", book)
+
+    def shadow_rows(self) -> pd.DataFrame:
+        return self._frame("shadow", ("entry_date", "signal_date", "expiry"), "entry_date")
+
+    def runs(self) -> pd.DataFrame:
+        return self._frame("runs", ("date",), "date")
+
+    def events(self, kind: str | None = None) -> list[dict]:
+        sql, args = "SELECT date, kind, detail_json FROM events", ()
+        if kind is not None:
+            sql, args = sql + " WHERE kind=?", (kind,)
+        return [{"date": _d(r["date"]), "kind": r["kind"], "detail": json.loads(r["detail_json"])}
+                for r in self._db.execute(sql + " ORDER BY rowid", args).fetchall()]
 
     # reconciliation
     def expected_positions(self) -> dict[str, float]:

@@ -7,7 +7,7 @@ FILES = [
     "volj/embed.py", "volj/controls.py", "volj/probes.py",
     "volj/strategies.py", "volj/gate.py", "volj/pipeline.py", "volj/alpaca_check.py",
     "volj/r02.py", "volj/config_fwd.py", "volj/fwd/__init__.py", "volj/fwd/signal.py", "volj/fwd/broker.py",
-    "volj/fwd/contracts.py", "volj/fwd/ledger.py", "volj/fwd/run.py",
+    "volj/fwd/contracts.py", "volj/fwd/ledger.py", "volj/fwd/run.py", "volj/fwd/report.py",
     "scripts/run_round1.py", "scripts/run_r02.py",
 ]
 

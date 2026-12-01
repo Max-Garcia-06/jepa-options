@@ -1,6 +1,7 @@
 import sqlite3
 from datetime import date
 
+import pandas as pd
 import pytest
 
 from volj.fwd.contracts import Fly
@@ -115,3 +116,23 @@ def test_last_run_date_counts_only_done(tmp_path):
         led.start_run(d, "x")
         led.finish_run(d, st)
     assert led.last_run_date() == date(2026, 11, 2)
+
+
+def test_read_accessors(L):
+    L.record_entry("har", d1, d0, 0.3, 12, "filled")
+    L.record_entry("always_short", d1, d0, 1.0, 0, "skipped", "late")
+    tid = L.add_tranche("har", d0, d1, FLY, 12, 16.5, 16.4, "o1")
+    L.add_hedge(d1, "har", 50, 600.0, "h1")
+    L.add_hedge(d2, "always_short", -5, 601.0, None)
+    L.add_shadow(d1, d0, "C", "P", 600.0, d2, 1, 1.1, 1, 1.1, 600.0)
+    L.add_event(d1, "exit_partial", {"x": 1})
+    L.start_run(d1, "rev"); L.finish_run(d1, "done")
+    assert [t.id for t in L.all_tranches()] == [tid] and L.all_tranches("always_short") == []
+    e = L.entries()
+    assert len(e) == 2 and e["entry_date"].iloc[0] == pd.Timestamp(d1) and len(L.entries("har")) == 1
+    assert list(L.hedges("har")["shares"]) == [50] and len(L.hedges()) == 2
+    s = L.shadow_rows()
+    assert s["signal_date"].iloc[0] == pd.Timestamp(d0) and s["strike"].iloc[0] == 600.0
+    assert list(L.runs()["status"]) == ["done"]
+    assert L.events("exit_partial") == [{"date": d1, "kind": "exit_partial", "detail": {"x": 1}}]
+    assert L.events("nope") == []
