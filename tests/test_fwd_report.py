@@ -151,6 +151,67 @@ def test_report_counts_skips_by_reason(L):
     assert r["checkpoint"]["note"] and r["har_minus_as_ci"]["n_days"] == 3
     assert r["fidelity"]["daily_corr"] != r["fidelity"]["daily_corr"]  # NaN: no shadow rows
     assert r["checkpoint"]["mechanics_ok"] is False
+    assert r["checkpoint"]["run_frac"] == pytest.approx(0.5)  # asof D[3] has no run row: sessions D[1], D[2]
+    assert r["first_trade_date"] == D[1].isoformat() and r["counts"]["expired"] == 0
+
+
+def test_n_sessions_includes_asof_once_it_has_a_run_row(L):
+    L.add_tranche("always_short", D[0], D[1], FLY, 10, 16.5, 16.4, "o")
+    L.start_run(D[1], "r"); L.finish_run(D[1], "done")
+    L.start_run(D[3], "r"); L.finish_run(D[3], "done")
+    bars = fly_bars([20, 16.5, 13, 12])
+    bars["SPY"] = s([600, 601, 602, 603])
+    spx = pd.Series(4000.0, index=pd.bdate_range("2026-11-25", periods=20))
+    r = build_report(L, _broker_with(bars, D), spx, pd.Series(18.0, index=spx.index), D[3])
+    assert r["checkpoint"]["run_frac"] == pytest.approx(2 / 3)  # sessions D[1]..D[3]
+
+
+def test_exposure_matched_scale_is_realized_har_over_realized_as(L):
+    L.record_entry("always_short", D[1], D[0], 1.0, 8, "filled")
+    L.record_entry("always_short", D[2], D[0], 1.0, 6, "filled")
+    L.record_entry("har", D[1], D[0], 1.0, 28, "filled")
+    L.record_entry("har", D[2], D[0], 0.0, 0, "zero", "zero_contracts")
+    L.add_tranche("always_short", D[0], D[1], FLY, 8, 16.5, 16.4, "a1")
+    L.add_tranche("always_short", D[0], D[2], FLY, 6, 16.5, 16.4, "a2")
+    L.add_tranche("har", D[0], D[1], FLY, 28, 16.5, 16.4, "h1")
+    bars = fly_bars([20, 16.5, 13, 12])
+    bars["SPY"] = s([600, 601, 602, 603])
+    spx = pd.Series(4000.0, index=pd.bdate_range("2026-11-25", periods=20))
+    r = build_report(L, _broker_with(bars, D), spx, pd.Series(18.0, index=spx.index), D[3])
+    assert r["books"]["always_short"]["mean_contracts"] == 7.0 and r["books"]["har"]["mean_contracts"] == 14.0
+    assert r["exposure_matched_as"]["scale"] == pytest.approx(2.0)  # 14 / 7, not 14 / AS_BASE(10)
+
+
+def test_build_report_end_to_end_with_shadow_rows(L):
+    bars, spy, call, put, expiry, K, idx = _straddle_world(L)
+    for i in (1, 2):  # more shadow entries on later days (same contracts are fine for the formula)
+        L.add_shadow(idx[i].date(), idx[i - 1].date(), "CALL", "PUT", K, expiry.date(), 1, 1, 1, 1, spy.iloc[i])
+    L.add_tranche("always_short", date(2026, 11, 30), idx[0].date(), FLY, 5, 16.5, 16.4, "o")
+    L.record_entry("always_short", idx[0].date(), date(2026, 11, 30), 1.0, 5, "filled")
+    L.start_run(idx[0].date(), "r"); L.finish_run(idx[0].date(), "done")
+    bars.update({s_: pd.Series(np.linspace(v, v - 2, len(idx)), index=idx) for s_, v in
+                 (("SC", 10.0), ("SP", 9.0), ("LC", 2.0), ("LP", 2.0))})
+    spx = pd.Series(4000 * np.exp(np.cumsum(np.random.default_rng(1).normal(0, .01, 40))),
+                    index=pd.bdate_range("2026-11-25", periods=40))
+    vix = pd.Series(18.0 + np.random.default_rng(2).normal(0, 1, 40), index=spx.index)
+    days = [d.date() for d in idx]
+    r = build_report(L, _broker_with(bars, days), spx, vix, days[-1])
+    f = r["fidelity"]
+    assert r["counts"]["shadow_used"] == 3 and r["counts"]["shadow_skipped"] == 0
+    assert f["n_days"] > 3 and np.isfinite(f["daily_corr"]) and np.isfinite(f["beta"])
+    assert np.isfinite(f["fly_vs_shadow_corr"]) and np.isfinite(f["fly_vs_proxy_corr"])
+    assert r["checkpoint"]["daily_corr"] == f["daily_corr"]
+    assert r["first_trade_date"] == idx[0].date().isoformat()
+    assert r["books"]["always_short"]["total"] != 0.0 and r["exposure_matched_as"]["scale"] == 0.0
+
+
+def test_expired_tranche_is_marked_to_expiry_not_forever(L):
+    f = Fly(D[2], 600.0, 610.0, 590.0, "SC", "SP", "LC", "LP")
+    tid = L.add_tranche("har", D[0], D[0], f, 1, 16.5, 16.4, "o")
+    L.expire_tranche(tid)
+    bars = fly_bars([20, 16.5, 13, 5])
+    pnl = book_pnl(L, bars, s([600] * 4), "har")
+    assert pnl.sum() == pytest.approx((16.5 - 13) * 100)  # stops at expiry D[2]; D[3] move excluded
 
 
 def test_empty_ledger_report(L):

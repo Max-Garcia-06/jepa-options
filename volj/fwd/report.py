@@ -6,13 +6,13 @@ deliveries are priced at spot (Ruling M), so P&L around assignments is approxima
 """
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
 from volj.alpaca_check import hedged_short_straddle_pnl, ols_beta, proxy_agreement, vega_scale
-from volj.config_fwd import (AS_BASE, BOOKS, BOOT, COST_VOLPT, HOLD, MECH_MIN_CORR,
+from volj.config_fwd import (BOOKS, BOOT, COST_VOLPT, HOLD, MECH_MIN_CORR,
                              MECH_MIN_RUN_FRAC, SKIP_REASONS)
 from volj.fwd.ledger import Ledger, Tranche
 from volj.gate import block_bootstrap_ci
@@ -30,7 +30,8 @@ def _ts(d) -> pd.Timestamp:
 def _tranche_pnl(t: Tranche, bars: dict[str, pd.Series], spy: pd.Series) -> pd.Series:
     """Daily $ P&L of one short fly: value falls -> gain. Entry at fill credit, exit at fill debit."""
     e = _ts(t.entry_date)
-    end = _ts(t.exit_date) if t.exit_date is not None else spy.index[-1]
+    end = (_ts(t.exit_date) if t.exit_date is not None
+           else _ts(t.expiry) if t.status == "expired" else spy.index[-1])
     window = spy.index[(spy.index >= e) & (spy.index <= end)]
     if len(window) == 0:
         return _EMPTY
@@ -152,8 +153,10 @@ def build_report(ledger: Ledger, broker, spx: pd.Series, vix: pd.Series, asof: d
         d = (both.iloc[:, 0] - both.iloc[:, 1]).to_numpy()
         lo, hi = block_bootstrap_ci(d, block=BOOT[0], n_boot=BOOT[1], alpha=BOOT[3], seed=BOOT[2])
         ci = {"mean": float(d.mean()), "lo": lo, "hi": hi, "n_days": len(d)}
-    matched = a_s * (books["har"]["mean_contracts"] / AS_BASE)
-    exposure_matched = _stats(matched)
+    # Ruling T: HAR realized mean contracts / always-short realized mean contracts (not nominal AS_BASE)
+    as_mean = books["always_short"]["mean_contracts"]
+    scale = books["har"]["mean_contracts"] / as_mean if as_mean else 0.0
+    exposure_matched = {**_stats(a_s * scale), "scale": scale}
 
     shadow_pnl, used, n_skipped = _shadow(ledger, bars, spy) if len(spy) else (_EMPTY, [], len(shadow))
     proxy = proxy_pnl(ledger, spx, vix, used) if used else _EMPTY
@@ -176,15 +179,19 @@ def build_report(ledger: Ledger, broker, spx: pd.Series, vix: pd.Series, asof: d
     counts = {r: int((ent["reason"] == r).sum()) if len(ent) else 0 for r in SKIP_REASONS}
     counts.update({
         "assignments": sum(t.status == "assigned" for t in tr),
+        "expired": sum(t.status == "expired" for t in tr),
         "runs_done": n_done,
         "runs_error": int((runs["status"] == "error").sum()) if len(runs) else 0,
         "unknown_exit_price": sum(t.exit_date is not None and t.exit_debit is None for t in tr),
         "shadow_used": len(used), "shadow_skipped": n_skipped})
 
     first_run = runs["date"].min().date() if len(runs) else start
-    n_sessions = len(broker.sessions(first_run, asof))
+    ran_asof = bool(len(runs)) and bool((runs["date"].dt.date == asof).any())
+    n_sessions = len(broker.sessions(first_run, asof if ran_asof else asof - timedelta(days=1)))
     report = {
-        "asof": asof.isoformat(), "books": books, "har_minus_as_ci": ci,
+        "asof": asof.isoformat(),
+        "first_trade_date": min(t.entry_date for t in tr).isoformat() if tr else None,
+        "books": books, "har_minus_as_ci": ci,
         "exposure_matched_as": exposure_matched, "fidelity": fidelity, "slippage": slip,
         "counts": counts,
         "assignment_pnl_approximate": any(t.status == "assigned" for t in tr),
