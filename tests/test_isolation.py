@@ -9,6 +9,7 @@ FILES = [
     "volj/r02.py", "volj/config_fwd.py", "volj/fwd/__init__.py", "volj/fwd/signal.py", "volj/fwd/broker.py",
     "volj/fwd/contracts.py", "volj/fwd/ledger.py", "volj/fwd/run.py", "volj/fwd/report.py",
     "scripts/run_round1.py", "scripts/run_r02.py",
+    "scripts/fwd.py", "scripts/fwd_launchd.py",
 ]
 
 

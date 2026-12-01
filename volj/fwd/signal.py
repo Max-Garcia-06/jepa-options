@@ -66,3 +66,17 @@ def har_weight(model: HarModel, spx: pd.Series, vix: pd.Series, t: pd.Timestamp)
     forecast = model.intercept + regs @ np.asarray(model.beta)
     w = (((v - model.cost) / 100.0) ** 2 - forecast) / model.target_std
     return float(np.clip(w, *S1_CLIP))
+
+
+def har_weights(model: HarModel, spx: pd.Series, vix: pd.Series, at: pd.DatetimeIndex) -> pd.Series:
+    """Vectorized har_weight over `at`; raises StaleInput on any missing/NaN date."""
+    at = pd.DatetimeIndex(at)
+    if not at.isin(spx.index).all() or not at.isin(vix.index).all():
+        raise StaleInput("dates missing from spx or vix")
+    regs = har_regressors(spx).loc[at]
+    v = vix.loc[at].to_numpy(float)
+    if regs.isna().any().any() or not np.isfinite(v).all():
+        raise StaleInput("NaN HAR regressor or VIX")
+    forecast = model.intercept + regs.to_numpy(float) @ np.asarray(model.beta)
+    w = (((v - model.cost) / 100.0) ** 2 - forecast) / model.target_std
+    return pd.Series(np.clip(w, *S1_CLIP), index=at)
