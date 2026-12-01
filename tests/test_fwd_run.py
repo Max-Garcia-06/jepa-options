@@ -309,6 +309,23 @@ def test_assignment_flags_tranche_and_rebalances_stock(env):
     assert {k: v for k, v in led.expected_positions().items() if v} == {k: v for k, v in b.positions().items() if v}
 
 
+def test_dry_run_and_error_rows_do_not_hide_missed_days(env):
+    b, led, *_ = env
+    led.start_run(date(2026, 11, 30), "x")
+    led.finish_run(date(2026, 11, 30), "dry_run")
+    b.clock = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
+    go(env, inputs=mk_inputs(date(2026, 12, 2)))
+    assert not [k for k in entries(led) if k[1] < "2026-12-03"]  # no done run ever: nothing missed
+    led2 = Ledger(env[2] / "led2.db")
+    led2.start_run(date(2026, 11, 27), "x")
+    led2.finish_run(date(2026, 11, 27), "done")
+    led2.start_run(date(2026, 11, 30), "x")
+    led2.finish_run(date(2026, 11, 30), "error")
+    run_day(b, led2, MODEL, mk_inputs(date(2026, 12, 2)), env[2] / "out2", "r", notify=env[3].append)
+    assert entries(led2)[("har", "2026-11-30")][:2] == ("skipped", "missed")
+    led2.close()
+
+
 def test_dry_run_places_nothing(env):
     b, led, tmp, _ = env
     seed_tranche(b, led)
