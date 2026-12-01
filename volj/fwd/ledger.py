@@ -1,0 +1,215 @@
+"""SQLite ledger: per-book source of truth (the Alpaca account nets both books' positions)."""
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from volj.config_fwd import SKIP_REASONS
+from volj.fwd.contracts import Fly
+
+ENTRY_STATUSES = ("filled", "partial", "unfilled", "skipped", "zero")
+TRANCHE_STATUSES = ("open", "closed", "assigned")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS entries(
+    book TEXT NOT NULL, entry_date TEXT NOT NULL, signal_date TEXT NOT NULL,
+    weight REAL NOT NULL, contracts INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT,
+    UNIQUE(book, entry_date));
+CREATE TABLE IF NOT EXISTS tranches(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, book TEXT NOT NULL, signal_date TEXT NOT NULL,
+    entry_date TEXT NOT NULL, expiry TEXT NOT NULL, k_center REAL NOT NULL,
+    k_call_wing REAL NOT NULL, k_put_wing REAL NOT NULL, legs_json TEXT NOT NULL,
+    contracts INTEGER NOT NULL, credit REAL NOT NULL, mid_at_submit REAL NOT NULL,
+    entry_order_id TEXT, exit_date TEXT, exit_debit REAL, exit_order_id TEXT,
+    status TEXT NOT NULL DEFAULT 'open');
+CREATE TABLE IF NOT EXISTS hedges(
+    date TEXT NOT NULL, book TEXT NOT NULL, shares INTEGER NOT NULL, price REAL NOT NULL,
+    order_id TEXT);
+CREATE TABLE IF NOT EXISTS shadow(
+    entry_date TEXT PRIMARY KEY, signal_date TEXT, call_symbol TEXT, put_symbol TEXT,
+    strike REAL, expiry TEXT, call_bid REAL, call_ask REAL, put_bid REAL, put_ask REAL, spy REAL);
+CREATE TABLE IF NOT EXISTS events(date TEXT NOT NULL, kind TEXT NOT NULL, detail_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(
+    date TEXT PRIMARY KEY, started_at TEXT NOT NULL, git_rev TEXT, status TEXT NOT NULL);
+"""
+
+
+def _iso(d: date) -> str:
+    return d.isoformat()
+
+
+def _d(s: str | None) -> date | None:
+    return date.fromisoformat(s) if s else None
+
+
+def _fly_to_json(fly: Fly) -> str:
+    return json.dumps({
+        "expiry": _iso(fly.expiry), "k_center": fly.k_center, "k_call_wing": fly.k_call_wing,
+        "k_put_wing": fly.k_put_wing, "short_call": fly.short_call, "short_put": fly.short_put,
+        "long_call": fly.long_call, "long_put": fly.long_put})
+
+
+def _fly_from_json(s: str) -> Fly:
+    j = json.loads(s)
+    j["expiry"] = date.fromisoformat(j["expiry"])
+    return Fly(**j)
+
+
+@dataclass(frozen=True)
+class Tranche:
+    id: int
+    book: str
+    signal_date: date
+    entry_date: date
+    expiry: date
+    k_center: float
+    k_call_wing: float
+    k_put_wing: float
+    fly: Fly
+    contracts: int
+    credit: float
+    mid_at_submit: float
+    entry_order_id: str | None
+    exit_date: date | None
+    exit_debit: float | None
+    exit_order_id: str | None
+    status: str
+
+
+class Ledger:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(self.path)
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript(_DDL)
+        self._db.commit()
+
+    def close(self) -> None:
+        self._db.close()
+
+    def _write(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
+        try:
+            cur = self._db.execute(sql, args)
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
+        return cur
+
+    # entries
+    def record_entry(self, book: str, entry_date: date, signal_date: date, weight: float,
+                     contracts: int, status: str, reason: str | None = None) -> None:
+        if status not in ENTRY_STATUSES:
+            raise ValueError(f"bad entry status {status!r}")
+        if reason is not None and reason not in SKIP_REASONS:
+            raise ValueError(f"bad skip reason {reason!r}")
+        self._write("INSERT INTO entries(book, entry_date, signal_date, weight, contracts, status, reason)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (book, _iso(entry_date), _iso(signal_date), weight, contracts, status, reason))
+
+    def record_entry_if_absent(self, book: str, entry_date: date, signal_date: date, weight: float,
+                               contracts: int, status: str, reason: str | None = None) -> bool:
+        if self.entry_exists(book, entry_date):
+            return False
+        try:
+            self.record_entry(book, entry_date, signal_date, weight, contracts, status, reason)
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
+    def entry_exists(self, book: str, entry_date: date) -> bool:
+        return self._db.execute("SELECT 1 FROM entries WHERE book=? AND entry_date=?",
+                                (book, _iso(entry_date))).fetchone() is not None
+
+    # tranches
+    def add_tranche(self, book: str, signal_date: date, entry_date: date, fly: Fly, contracts: int,
+                    credit: float, mid_at_submit: float, order_id: str) -> int:
+        cur = self._write(
+            "INSERT INTO tranches(book, signal_date, entry_date, expiry, k_center, k_call_wing,"
+            " k_put_wing, legs_json, contracts, credit, mid_at_submit, entry_order_id, status)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'open')",
+            (book, _iso(signal_date), _iso(entry_date), _iso(fly.expiry), fly.k_center,
+             fly.k_call_wing, fly.k_put_wing, _fly_to_json(fly), contracts, credit,
+             mid_at_submit, order_id))
+        return int(cur.lastrowid)
+
+    @staticmethod
+    def _tranche(r: sqlite3.Row) -> Tranche:
+        return Tranche(
+            id=r["id"], book=r["book"], signal_date=_d(r["signal_date"]), entry_date=_d(r["entry_date"]),
+            expiry=_d(r["expiry"]), k_center=r["k_center"], k_call_wing=r["k_call_wing"],
+            k_put_wing=r["k_put_wing"], fly=_fly_from_json(r["legs_json"]), contracts=r["contracts"],
+            credit=r["credit"], mid_at_submit=r["mid_at_submit"], entry_order_id=r["entry_order_id"],
+            exit_date=_d(r["exit_date"]), exit_debit=r["exit_debit"], exit_order_id=r["exit_order_id"],
+            status=r["status"])
+
+    def open_tranches(self, book: str | None = None) -> list[Tranche]:
+        sql, args = "SELECT * FROM tranches WHERE status='open'", ()
+        if book is not None:
+            sql, args = sql + " AND book=?", (book,)
+        rows = self._db.execute(sql + " ORDER BY id", args).fetchall()
+        return [self._tranche(r) for r in rows]
+
+    def close_tranche(self, tranche_id: int, exit_date: date, debit: float, order_id: str) -> None:
+        cur = self._write("UPDATE tranches SET status='closed', exit_date=?, exit_debit=?, exit_order_id=?"
+                          " WHERE id=?", (_iso(exit_date), debit, order_id, tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no tranche {tranche_id}")
+
+    def flag_tranche(self, tranche_id: int, status: str) -> None:
+        if status not in TRANCHE_STATUSES:
+            raise ValueError(f"bad tranche status {status!r}")
+        cur = self._write("UPDATE tranches SET status=? WHERE id=?", (status, tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no tranche {tranche_id}")
+
+    # hedges
+    def add_hedge(self, date: date, book: str, shares: int, price: float, order_id: str | None) -> None:
+        self._write("INSERT INTO hedges(date, book, shares, price, order_id) VALUES(?,?,?,?,?)",
+                    (_iso(date), book, shares, price, order_id))
+
+    def hedge_shares(self, book: str) -> int:
+        r = self._db.execute("SELECT COALESCE(SUM(shares),0) FROM hedges WHERE book=?", (book,)).fetchone()
+        return int(r[0])
+
+    # shadow / events / runs
+    def add_shadow(self, entry_date: date, signal_date: date, call_symbol: str, put_symbol: str,
+                   strike: float, expiry: date, call_bid: float, call_ask: float,
+                   put_bid: float, put_ask: float, spy: float) -> None:
+        self._write("INSERT OR REPLACE INTO shadow(entry_date, signal_date, call_symbol, put_symbol, strike,"
+                    " expiry, call_bid, call_ask, put_bid, put_ask, spy) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (_iso(entry_date), _iso(signal_date), call_symbol, put_symbol, strike, _iso(expiry),
+                     call_bid, call_ask, put_bid, put_ask, spy))
+
+    def add_event(self, date: date, kind: str, detail: dict) -> None:
+        self._write("INSERT INTO events(date, kind, detail_json) VALUES(?,?,?)",
+                    (_iso(date), kind, json.dumps(detail, default=str)))
+
+    def start_run(self, date: date, git_rev: str) -> bool:
+        r = self._db.execute("SELECT status FROM runs WHERE date=?", (_iso(date),)).fetchone()
+        if r is not None and r["status"] == "done":
+            return False
+        self._write("INSERT OR REPLACE INTO runs(date, started_at, git_rev, status) VALUES(?,?,?,'started')",
+                    (_iso(date), datetime.now(timezone.utc).isoformat(), git_rev))
+        return True
+
+    def finish_run(self, date: date, status: str) -> None:
+        self._write("UPDATE runs SET status=? WHERE date=?", (status, _iso(date)))
+
+    def last_run_date(self) -> date | None:
+        r = self._db.execute("SELECT MAX(date) FROM runs").fetchone()
+        return _d(r[0])
+
+    # reconciliation
+    def expected_positions(self) -> dict[str, float]:
+        pos: dict[str, float] = {}
+        for t in self.open_tranches():
+            f = t.fly
+            for sym, sign in ((f.short_call, -1), (f.short_put, -1), (f.long_call, 1), (f.long_put, 1)):
+                pos[sym] = pos.get(sym, 0) + sign * t.contracts
+        pos["SPY"] = sum(self.hedge_shares(b) for b in
+                         [r[0] for r in self._db.execute("SELECT DISTINCT book FROM hedges")])
+        return pos
