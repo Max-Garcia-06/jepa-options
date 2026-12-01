@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS tranches(
     k_call_wing REAL NOT NULL, k_put_wing REAL NOT NULL, legs_json TEXT NOT NULL,
     contracts INTEGER NOT NULL, credit REAL NOT NULL, mid_at_submit REAL NOT NULL,
     entry_order_id TEXT, exit_date TEXT, exit_debit REAL, exit_order_id TEXT,
-    status TEXT NOT NULL DEFAULT 'open');
+    status TEXT NOT NULL DEFAULT 'open', assigned_legs TEXT);
 CREATE TABLE IF NOT EXISTS hedges(
     date TEXT NOT NULL, book TEXT NOT NULL, shares INTEGER NOT NULL, price REAL NOT NULL,
     order_id TEXT);
@@ -76,6 +76,7 @@ class Tranche:
     exit_debit: float | None
     exit_order_id: str | None
     status: str
+    assigned_legs: tuple[str, ...] = ()  # short legs assigned away (status 'assigned')
 
 
 class Ledger:
@@ -85,6 +86,8 @@ class Ledger:
         self._db = sqlite3.connect(self.path)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_DDL)
+        if "assigned_legs" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
+            self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_legs TEXT")
         self._db.commit()
 
     def close(self) -> None:
@@ -144,7 +147,7 @@ class Ledger:
             k_put_wing=r["k_put_wing"], fly=_fly_from_json(r["legs_json"]), contracts=r["contracts"],
             credit=r["credit"], mid_at_submit=r["mid_at_submit"], entry_order_id=r["entry_order_id"],
             exit_date=_d(r["exit_date"]), exit_debit=r["exit_debit"], exit_order_id=r["exit_order_id"],
-            status=r["status"])
+            status=r["status"], assigned_legs=tuple(json.loads(r["assigned_legs"] or "[]")))
 
     def open_tranches(self, book: str | None = None) -> list[Tranche]:
         sql, args = "SELECT * FROM tranches WHERE status='open'", ()
@@ -165,6 +168,25 @@ class Ledger:
         cur = self._write("UPDATE tranches SET status=? WHERE id=?", (status, tranche_id))
         if cur.rowcount != 1:
             raise KeyError(f"no tranche {tranche_id}")
+
+    def assign_tranche(self, tranche_id: int, gone: list[str]) -> None:
+        """Flag assigned; the remaining legs stay expected until close_assigned_legs()."""
+        cur = self._write("UPDATE tranches SET status='assigned', assigned_legs=? WHERE id=?",
+                          (json.dumps(sorted(gone)), tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no tranche {tranche_id}")
+
+    def pending_assigned(self) -> list[Tranche]:
+        rows = self._db.execute("SELECT * FROM tranches WHERE status='assigned' AND exit_date IS NULL"
+                                " ORDER BY id").fetchall()
+        return [self._tranche(r) for r in rows]
+
+    def close_assigned_legs(self, tranche_id: int, exit_date: date, debit: float | None,
+                            order_id: str) -> None:
+        cur = self._write("UPDATE tranches SET exit_date=?, exit_debit=?, exit_order_id=?"
+                          " WHERE id=? AND status='assigned'", (_iso(exit_date), debit, order_id, tranche_id))
+        if cur.rowcount != 1:
+            raise KeyError(f"no assigned tranche {tranche_id}")
 
     # hedges
     def add_hedge(self, date: date, book: str, shares: int, price: float, order_id: str | None) -> None:
@@ -206,9 +228,11 @@ class Ledger:
     # reconciliation
     def expected_positions(self) -> dict[str, float]:
         pos: dict[str, float] = {}
-        for t in self.open_tranches():
+        for t in self.open_tranches() + self.pending_assigned():
             f = t.fly
             for sym, sign in ((f.short_call, -1), (f.short_put, -1), (f.long_call, 1), (f.long_put, 1)):
+                if sym in t.assigned_legs:
+                    continue
                 pos[sym] = pos.get(sym, 0) + sign * t.contracts
         pos["SPY"] = sum(self.hedge_shares(b) for b in
                          [r[0] for r in self._db.execute("SELECT DISTINCT book FROM hedges")])

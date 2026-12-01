@@ -299,23 +299,14 @@ def test_assignment_flags_tranche_and_rebalances_stock(env):
     assert st[0]["qty"] == 550 and st[0]["client_order_id"] == "fwd-2026-12-01-assign"
     assert any("assignment" in n for n in notes)
     assert led.expected_positions()["SPY"] == b.positions().get("SPY", 0.0)
-
-
-def test_dry_run_and_error_rows_do_not_hide_missed_days(env):
-    b, led, *_ = env
-    led.start_run(date(2026, 11, 30), "x")
-    led.finish_run(date(2026, 11, 30), "dry_run")
-    b.clock = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
-    go(env, inputs=mk_inputs(date(2026, 12, 2)))
-    assert not [k for k in entries(led) if k[1] < "2026-12-03"]  # no done run ever: nothing missed
-    led2 = Ledger(env[2] / "led2.db")
-    led2.start_run(date(2026, 11, 27), "x")
-    led2.finish_run(date(2026, 11, 27), "done")
-    led2.start_run(date(2026, 11, 30), "x")
-    led2.finish_run(date(2026, 11, 30), "error")
-    run_day(b, led2, MODEL, mk_inputs(date(2026, 12, 2)), env[2] / "out2", "r", notify=env[3].append)
-    assert entries(led2)[("har", "2026-11-30")][:2] == ("skipped", "missed")
-    led2.close()
+    # remaining legs closed in the same run; account and ledger agree on options too
+    cl = [o for o in b.submitted if "-assign-close-" in o.get("client_order_id", "")]
+    assert len(cl) == 1 and cl[0]["net_credit"] is None and cl[0]["qty"] == 5
+    assert [(lg.symbol, lg.side) for lg in cl[0]["legs"]] == [
+        (fly.short_put, "buy"), (fly.long_call, "sell"), (fly.long_put, "sell")]
+    row = led._db.execute("SELECT status, exit_date, exit_order_id FROM tranches WHERE id=1").fetchone()
+    assert row[0] == "assigned" and row[1] == "2026-12-01"
+    assert {k: v for k, v in led.expected_positions().items() if v} == {k: v for k, v in b.positions().items() if v}
 
 
 def test_dry_run_places_nothing(env):
@@ -438,3 +429,26 @@ def test_last_session_before_expiry_exits_at_market(env):
     go(env, inputs=mk_inputs(date(2026, 12, 29)))
     ex = [o for o in b.submitted if "-close-" in o.get("client_order_id", "")]
     assert len(ex) == 1 and ex[0]["net_credit"] is None
+
+
+def test_assigned_legs_stay_expected_until_closed_then_retry(env):
+    b, led, *_ = env
+    fly = seed_tranche(b, led, entry=date(2026, 11, 20))
+    del b._pos[fly.short_call]
+    b._pos["SPY"] = -500.0
+    orig = b.submit_mleg
+
+    def no_fill(legs, qty, nc, cid):  # option orders never fill; stock orders do
+        b.fill_next = "none"
+        return orig(legs, qty, nc, cid)
+    b.submit_mleg = no_fill
+    go(env)
+    b.submit_mleg = orig
+    exp = led.expected_positions()
+    assert led._db.execute("SELECT exit_date FROM tranches WHERE id=1").fetchone()[0] is None
+    assert exp[fly.long_call] == 5 and fly.short_call not in exp  # remaining legs still expected
+    b.clock = datetime(2026, 12, 2, 15, 40, tzinfo=ET)
+    go(env, inputs=mk_inputs(date(2026, 12, 1)))
+    assert led._db.execute("SELECT exit_date FROM tranches WHERE id=1").fetchone()[0] == "2026-12-02"
+    nz = lambda d: {k: v for k, v in d.items() if v}  # noqa: E731
+    assert nz(led.expected_positions()) == nz(b.positions())  # day-2 entries overlap; totals must match

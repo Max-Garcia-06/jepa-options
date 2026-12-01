@@ -140,6 +140,31 @@ class _Day:
         self.s["events"].append({"kind": "missed", "book": book, "date": d.isoformat()})
 
     def reconcile(self) -> None:
+        self.detect_assignment()
+        self.close_assigned()
+
+    def close_assigned(self) -> None:
+        """Market-close the surviving legs of assigned tranches (retried each run until filled)."""
+        for t in self.led.pending_assigned():
+            legs = [lg for lg in t.fly.legs(opening=False) if lg.symbol not in t.assigned_legs]
+            if self.dry:
+                self.ev("assign_close_pending", {"tranche": t.id})
+                continue
+            if self.late():
+                self.ev("late_skip", {"what": "assign_close", "tranche": t.id})
+                continue
+            cid = f"{ORDER_PREFIX[t.book]}{self.today}-assign-close-{t.id}"
+            oid = self.submit(self.b.submit_mleg, legs, t.contracts, None, cid=cid)
+            if oid is None:
+                continue
+            st = self.finish_order(oid)
+            if st.filled_qty >= t.contracts:
+                self.led.close_assigned_legs(t.id, self.today, st.filled_avg_price, oid)
+            else:
+                self.ev("assign_close_unfilled", {"tranche": t.id, "filled": st.filled_qty})
+                self.notify(f"fwd: assigned tranche {t.id} legs not closed ({st.filled_qty}/{t.contracts})")
+
+    def detect_assignment(self) -> None:
         exp, act = self.led.expected_positions(), self.b.positions()
         diffs = {s: {"expected": e, "actual": act.get(s, 0.0)} for s, e in exp.items()
                  if act.get(s, 0.0) != e}
@@ -158,7 +183,7 @@ class _Day:
         if self.dry:
             return
         for t in hit:
-            self.led.flag_tranche(t.id, "assigned")
+            self.led.assign_tranche(t.id, [x for x in (t.fly.short_call, t.fly.short_put) if x in gone])
         # Keep the ledger's SPY equal to the account: book the shares delivered by assignment
         # (actual - expected, at spot) and the offsetting trade, both under the owning book.
         book, spot = hit[0].book, self.b.spy_price()
