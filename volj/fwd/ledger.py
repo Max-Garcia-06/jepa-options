@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS tranches(
     k_call_wing REAL NOT NULL, k_put_wing REAL NOT NULL, legs_json TEXT NOT NULL,
     contracts INTEGER NOT NULL, credit REAL NOT NULL, mid_at_submit REAL NOT NULL,
     entry_order_id TEXT, exit_date TEXT, exit_debit REAL, exit_order_id TEXT,
-    status TEXT NOT NULL DEFAULT 'open', assigned_legs TEXT, assigned_closed_qty INTEGER NOT NULL DEFAULT 0);
+    status TEXT NOT NULL DEFAULT 'open', assigned_legs TEXT, assigned_closed_qty INTEGER NOT NULL DEFAULT 0,
+    assigned_debit_sum REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS hedges(
     date TEXT NOT NULL, book TEXT NOT NULL, shares INTEGER NOT NULL, price REAL NOT NULL,
     order_id TEXT);
@@ -91,7 +92,8 @@ class Ledger:
             self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_legs TEXT")
         if "assigned_closed_qty" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
             self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_closed_qty INTEGER NOT NULL DEFAULT 0")
-        self._db.commit()
+        if "assigned_debit_sum" not in {r[1] for r in self._db.execute("PRAGMA table_info(tranches)")}:
+            self._db.execute("ALTER TABLE tranches ADD COLUMN assigned_debit_sum REAL DEFAULT 0")
         self._db.commit()
 
     def close(self) -> None:
@@ -186,16 +188,19 @@ class Ledger:
                                 " ORDER BY id").fetchall()
         return [self._tranche(r) for r in rows]
 
-    def add_assigned_closed(self, tranche_id: int, qty: int) -> None:
-        cur = self._write("UPDATE tranches SET assigned_closed_qty=assigned_closed_qty+? WHERE id=?"
-                          " AND status='assigned'", (qty, tranche_id))
+    def add_assigned_closed(self, tranche_id: int, qty: int, price: float | None) -> None:
+        """Accumulate a partial close; an unknown fill price makes the debit sum NULL (unknown)."""
+        cur = self._write("UPDATE tranches SET assigned_closed_qty=assigned_closed_qty+?,"
+                          " assigned_debit_sum=assigned_debit_sum+? WHERE id=? AND status='assigned'",
+                          (qty, None if price is None else qty * price, tranche_id))
         if cur.rowcount != 1:
             raise KeyError(f"no assigned tranche {tranche_id}")
 
-    def close_assigned_legs(self, tranche_id: int, exit_date: date, debit: float | None,
-                            order_id: str) -> None:
-        cur = self._write("UPDATE tranches SET exit_date=?, exit_debit=?, exit_order_id=?"
-                          " WHERE id=? AND status='assigned'", (_iso(exit_date), debit, order_id, tranche_id))
+    def close_assigned_legs(self, tranche_id: int, exit_date: date, order_id: str) -> None:
+        """Book the exit; exit_debit is the qty-weighted average over all partial closes."""
+        cur = self._write("UPDATE tranches SET exit_date=?, exit_debit=assigned_debit_sum/contracts,"
+                          " exit_order_id=? WHERE id=? AND status='assigned'",
+                          (_iso(exit_date), order_id, tranche_id))
         if cur.rowcount != 1:
             raise KeyError(f"no assigned tranche {tranche_id}")
 

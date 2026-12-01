@@ -478,9 +478,9 @@ def test_partial_assign_close_retries_only_the_remainder(env):
     b._pos["SPY"] = -500.0
     orig = b.submit_mleg
 
-    def part(legs, qty, nc, cid):
+    def part(legs, qty, nc, cid):  # the fake reports net_credit as the fill price
         if "assign-close" in cid:
-            b.fill_next = 3
+            b.fill_next, nc = 3, 4.0
         return orig(legs, qty, nc, cid)
     b.submit_mleg = part
     go(env)
@@ -488,10 +488,13 @@ def test_partial_assign_close_retries_only_the_remainder(env):
     assert led._db.execute("SELECT exit_date, assigned_closed_qty FROM tranches WHERE id=1").fetchone()[:] == (None, 3)
     assert led.expected_positions()[fly.long_call] == 2 + 50  # 2 left of the seeded tranche + day-1 entries
     b.clock = datetime(2026, 12, 2, 15, 40, tzinfo=ET)
+    b.submit_mleg = lambda legs, qty, nc, cid: orig(legs, qty, 7.0 if "assign-close" in cid else nc, cid)
     go(env, inputs=mk_inputs(date(2026, 12, 1)))
     cl = [o for o in b.submitted if o.get("client_order_id") == "as-2026-12-02-assign-close-1"]
     assert len(cl) == 1 and cl[0]["qty"] == 2
     assert led._db.execute("SELECT exit_date FROM tranches WHERE id=1").fetchone()[0] == "2026-12-02"
+    assert led._db.execute("SELECT exit_debit FROM tranches WHERE id=1").fetchone()[0] == pytest.approx(
+        (3 * 4.0 + 2 * 7.0) / 5)
     nz = lambda d: {k: v for k, v in d.items() if v}  # noqa: E731
     assert nz(led.expected_positions()) == nz(b.positions())
     s = json.loads((env[2] / "out" / "runs" / "2026-12-02.json").read_text())

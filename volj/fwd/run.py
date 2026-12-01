@@ -160,9 +160,9 @@ class _Day:
                 continue
             st = self.finish_order(oid)
             if st.filled_qty:
-                self.led.add_assigned_closed(t.id, st.filled_qty)
+                self.led.add_assigned_closed(t.id, st.filled_qty, st.filled_avg_price)
             if st.filled_qty >= todo:
-                self.led.close_assigned_legs(t.id, self.today, st.filled_avg_price, oid)
+                self.led.close_assigned_legs(t.id, self.today, oid)
             else:
                 self.ev("assign_close_unfilled", {"tranche": t.id, "filled": st.filled_qty, "of": todo})
                 self.notify(f"fwd: assigned tranche {t.id} legs not fully closed ({st.filled_qty}/{todo})")
