@@ -81,3 +81,42 @@ def test_mleg_negative_fill_price_becomes_positive():
     assert brk.order_state_from_alpaca(o) == OrderState("filled", 3, 2.45)
     o2 = NS(status="new", filled_qty=None, filled_avg_price=None, order_class="mleg")
     assert brk.order_state_from_alpaca(o2) == OrderState("new", 0, None)
+
+
+def test_quotes_omit_none_bid(monkeypatch):
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    raw = {"A": NS(bid_price=None, ask_price=1.0), "B": NS(bid_price=1.0, ask_price=1.2),
+           "C": NS(bid_price="x", ask_price=1.0)}
+    b._opt = NS(get_option_latest_quote=lambda req: raw)
+    assert b.quotes(["A", "B", "C"]) == {"B": Quote(1.0, 1.2)}
+
+
+def _api_error(code):
+    from types import SimpleNamespace as NS
+    from alpaca.common.exceptions import APIError
+    return APIError("{}", NS(response=NS(status_code=code)))
+
+
+def test_cancel_tolerates_already_done_race_only():
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+
+    def boom(code):
+        def f(oid):
+            raise _api_error(code)
+        return f
+    b._trading = NS(cancel_order_by_id=boom(422))
+    b.cancel("oid")  # no raise
+    b._trading = NS(cancel_order_by_id=boom(500))
+    with pytest.raises(Exception):
+        b.cancel("oid")
+
+
+def test_fake_fill_on_poll_late_fill():
+    b = FakeBroker(); b.fill_on_poll = (3, "full")
+    oid = b.submit_mleg([Leg("X", "sell")], 2, 1.0, "c")
+    assert b.order(oid).status == "new"
+    assert b.order(oid).status == "new"
+    assert b.order(oid) == OrderState("filled", 2, 1.0)
+    assert b.positions() == {"X": -2.0}

@@ -1,5 +1,6 @@
 """Broker boundary: the only module that talks to Alpaca (paper trading + market data)."""
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -7,6 +8,7 @@ from typing import Literal, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import OptionsFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.historical.option import OptionHistoricalDataClient
@@ -21,6 +23,7 @@ from alpaca.trading.requests import (GetCalendarRequest, GetOptionContractsReque
 from volj.alpaca_check import _daily_closes
 
 ET = ZoneInfo("America/New_York")
+log = logging.getLogger(__name__)
 
 # Alpaca mleg limit_price: positive = debit (we pay), negative = credit (we receive).
 # Evidence: alpaca-py 0.45.0 alpaca/trading/requests.py, OrderRequest/LimitOrderRequest
@@ -183,7 +186,16 @@ class AlpacaBroker:
             return {}
         raw = self._opt.get_option_latest_quote(
             OptionLatestQuoteRequest(symbol_or_symbols=symbols, feed=OptionsFeed.INDICATIVE))
-        return {s: Quote(float(q.bid_price), float(q.ask_price)) for s, q in raw.items()}
+        out: dict[str, Quote] = {}
+        for s, q in raw.items():
+            try:
+                bid, ask = float(q.bid_price), float(q.ask_price)
+            except (TypeError, ValueError):
+                continue  # missing/non-numeric side: treat symbol as absent
+            if bid != bid or ask != ask:  # NaN
+                continue
+            out[s] = Quote(bid, ask)
+        return out
 
     def submit_mleg(self, legs: list[Leg], qty: int, net_credit: float | None,
                     client_order_id: str) -> str:
@@ -200,7 +212,13 @@ class AlpacaBroker:
         return order_state_from_alpaca(self._trading.get_order_by_id(order_id))
 
     def cancel(self, order_id: str) -> None:
-        self._trading.cancel_order_by_id(order_id)
+        """Cancel; tolerates the race where the order already filled/canceled (404/422)."""
+        try:
+            self._trading.cancel_order_by_id(order_id)
+        except APIError as err:
+            if err.status_code not in (404, 422):
+                raise
+            log.warning("cancel %s ignored (already done?): %s", order_id, err)
 
     def positions(self) -> dict[str, float]:
         return {p.symbol: float(p.qty) for p in self._trading.get_all_positions()}

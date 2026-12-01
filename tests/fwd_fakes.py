@@ -21,6 +21,7 @@ class FakeBroker:
         self.bars: dict[str, pd.Series] = {}
         self.fill: str | int = "full"       # default fill behavior: "full" | "none" | int
         self.fill_next: str | int | None = None  # one-shot override for the next order
+        self.fill_on_poll: tuple[int, str | int] | None = None  # (n, fill): at the n-th order() call, fill lands
         self.submitted: list[dict] = []
         self._orders: dict[str, dict] = {}
         self._pos: dict[str, float] = {}
@@ -74,8 +75,11 @@ class FakeBroker:
         oid = f"fake-{len(self.submitted) + 1}"
         self.submitted.append({"id": oid, **rec})
         self._orders[oid] = {"qty": qty, "fill": self._take_fill(), "price": price,
-                             "effects": effects, "filled": 0, "canceled": False}
-        self._apply_fill(self._orders[oid])
+                             "effects": effects, "filled": 0, "canceled": False,
+                             "polls": 0, "late": self.fill_on_poll}
+        self.fill_on_poll = None
+        if self._orders[oid]["late"] is None:
+            self._apply_fill(self._orders[oid])
         return oid
 
     def _apply_fill(self, o: dict) -> None:
@@ -101,6 +105,11 @@ class FakeBroker:
 
     def order(self, order_id: str) -> OrderState:
         o = self._orders[order_id]
+        o["polls"] += 1
+        if o["late"] is not None and o["polls"] >= o["late"][0] and not o["canceled"]:
+            o["fill"] = o["late"][1]
+            o["late"] = None
+            self._apply_fill(o)
         if o["filled"] >= o["qty"]:
             status = "filled"
         elif o["canceled"]:
