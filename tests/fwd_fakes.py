@@ -125,6 +125,12 @@ class FakeBroker:
         price = None if o["filled"] == 0 or o["price"] is None else abs(o["price"])
         return OrderState(status, o["filled"], price)
 
+    def order_by_client_id(self, client_order_id: str) -> tuple[str, OrderState] | None:
+        for rec in self.submitted:
+            if rec["client_order_id"] == client_order_id:
+                return rec["id"], self.order(rec["id"])
+        return None
+
     def cancel(self, order_id: str) -> None:
         o = self._orders[order_id]
         if o["filled"] < o["qty"]:

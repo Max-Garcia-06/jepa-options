@@ -36,6 +36,20 @@ log = logging.getLogger(__name__)
 EXPECTED_CREDIT_SIGN = -1
 
 
+MAX_SYMBOLS = 100  # Alpaca caps comma-separated symbol lists (latest quotes, bars) at 100 per request
+
+
+def chunks(items: list, n: int = MAX_SYMBOLS) -> list[list]:
+    return [items[i:i + n] for i in range(0, len(items), n)]
+
+
+def signed_position_qty(p) -> float:
+    """Position qty signed from its side (short -> negative), correct whatever sign Alpaca's qty carries."""
+    side = str(getattr(p.side, "value", p.side)).lower()
+    q = abs(float(p.qty))
+    return -q if side == "short" else q
+
+
 class DuplicateOrder(Exception):
     """The broker rejected a client_order_id it has already seen (deterministic ids => rerun guard)."""
 
@@ -104,6 +118,9 @@ class Broker(Protocol):
         """filled_avg_price is always a non-negative magnitude (or None if unfilled)."""
         ...
     def cancel(self, order_id: str) -> None: ...
+    def order_by_client_id(self, client_order_id: str) -> tuple[str, OrderState] | None:
+        """The (id, state) of an already-submitted order with this client_order_id, else None."""
+        ...
     def positions(self) -> dict[str, float]: ...
     def daily_bars(self, symbols: list[str], start: date, end: date) -> dict[str, pd.Series]: ...
     def sleep_until(self, t: datetime) -> None: ...
@@ -192,17 +209,18 @@ class AlpacaBroker:
     def quotes(self, symbols: list[str]) -> dict[str, Quote]:
         if not symbols:
             return {}
-        raw = self._opt.get_option_latest_quote(
-            OptionLatestQuoteRequest(symbol_or_symbols=symbols, feed=OptionsFeed.INDICATIVE))
         out: dict[str, Quote] = {}
-        for s, q in raw.items():
-            try:
-                bid, ask = float(q.bid_price), float(q.ask_price)
-            except (TypeError, ValueError):
-                continue  # missing/non-numeric side: treat symbol as absent
-            if bid != bid or ask != ask:  # NaN
-                continue
-            out[s] = Quote(bid, ask)
+        for part in chunks(symbols):
+            raw = self._opt.get_option_latest_quote(
+                OptionLatestQuoteRequest(symbol_or_symbols=part, feed=OptionsFeed.INDICATIVE))
+            for s, q in raw.items():
+                try:
+                    bid, ask = float(q.bid_price), float(q.ask_price)
+                except (TypeError, ValueError):
+                    continue  # missing/non-numeric side: treat symbol as absent
+                if bid != bid or ask != ask:  # NaN
+                    continue
+                out[s] = Quote(bid, ask)
         return out
 
     def submit_mleg(self, legs: list[Leg], qty: int, net_credit: float | None,
@@ -225,6 +243,15 @@ class AlpacaBroker:
     def order(self, order_id: str) -> OrderState:
         return order_state_from_alpaca(self._trading.get_order_by_id(order_id))
 
+    def order_by_client_id(self, client_order_id: str) -> tuple[str, OrderState] | None:
+        try:
+            o = self._trading.get_order_by_client_id(client_order_id)
+        except APIError as err:
+            if err.status_code == 404:
+                return None
+            raise
+        return str(o.id), order_state_from_alpaca(o)
+
     def cancel(self, order_id: str) -> None:
         """Cancel; tolerates the race where the order already filled/canceled (404/422)."""
         try:
@@ -235,22 +262,22 @@ class AlpacaBroker:
             log.warning("cancel %s ignored (already done?): %s", order_id, err)
 
     def positions(self) -> dict[str, float]:
-        return {p.symbol: float(p.qty) for p in self._trading.get_all_positions()}
+        return {p.symbol: signed_position_qty(p) for p in self._trading.get_all_positions()}
 
     def daily_bars(self, symbols: list[str], start: date, end: date) -> dict[str, pd.Series]:
         out: dict[str, pd.Series] = {}
         stocks = [s for s in symbols if len(s) <= 6]
         opts = [s for s in symbols if len(s) > 6]
         s0, s1 = datetime.combine(start, datetime.min.time()), datetime.combine(end, datetime.max.time())
-        if stocks:
+        for part in chunks(stocks):
             bars = self._stock.get_stock_bars(StockBarsRequest(
-                symbol_or_symbols=stocks, timeframe=TimeFrame.Day, start=s0, end=s1,
+                symbol_or_symbols=part, timeframe=TimeFrame.Day, start=s0, end=s1,
                 adjustment="raw"))
-            out.update({s: _daily_closes(bars, s) for s in stocks})
-        if opts:
+            out.update({s: _daily_closes(bars, s) for s in part})
+        for part in chunks(opts):
             bars = self._opt.get_option_bars(OptionBarsRequest(
-                symbol_or_symbols=opts, timeframe=TimeFrame.Day, start=s0, end=s1))
-            out.update({s: _daily_closes(bars, s) for s in opts})
+                symbol_or_symbols=part, timeframe=TimeFrame.Day, start=s0, end=s1))
+            out.update({s: _daily_closes(bars, s) for s in part})
         return out
 
     def sleep_until(self, t: datetime) -> None:

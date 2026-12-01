@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pytest
 
 from tests.fwd_fakes import FakeBroker
@@ -120,3 +121,78 @@ def test_fake_fill_on_poll_late_fill():
     assert b.order(oid).status == "new"
     assert b.order(oid) == OrderState("filled", 2, 1.0)
     assert b.positions() == {"X": -2.0}
+
+
+def test_chunks_cap_at_100():
+    from volj.fwd.broker import MAX_SYMBOLS, chunks
+    assert MAX_SYMBOLS == 100
+    assert chunks([], 100) == []
+    parts = chunks([f"S{i}" for i in range(250)])
+    assert [len(p) for p in parts] == [100, 100, 50]
+    assert [x for p in parts for x in p] == [f"S{i}" for i in range(250)]
+    assert [len(p) for p in chunks(list(range(100)))] == [100]
+
+
+def test_quotes_chunks_requests_and_merges(monkeypatch):
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    seen = []
+
+    def latest(req):
+        seen.append(list(req.symbol_or_symbols))
+        return {s: NS(bid_price=1.0, ask_price=1.2) for s in req.symbol_or_symbols}
+    b._opt = NS(get_option_latest_quote=latest)
+    syms = [f"SPY261231C{i:08d}" for i in range(230)]
+    out = b.quotes(syms)
+    assert [len(p) for p in seen] == [100, 100, 30] and set(out) == set(syms)
+
+
+def test_daily_bars_chunks_requests(monkeypatch):
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    seen = {"stock": [], "opt": []}
+    b._stock = NS(get_stock_bars=lambda req: seen["stock"].append(list(req.symbol_or_symbols)) or "s")
+    b._opt = NS(get_option_bars=lambda req: seen["opt"].append(list(req.symbol_or_symbols)) or "o")
+    monkeypatch.setattr(brk, "_daily_closes", lambda bars, s: pd.Series([1.0]))
+    syms = ["SPY"] + [f"SPY261231C{i:08d}" for i in range(205)]
+    out = b.daily_bars(syms, date(2026, 12, 1), date(2026, 12, 4))
+    assert [len(p) for p in seen["opt"]] == [100, 100, 5] and seen["stock"] == [["SPY"]]
+    assert set(out) == set(syms)
+
+
+def test_positions_sign_comes_from_side():
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    b._trading = NS(get_all_positions=lambda: [
+        NS(symbol="SHORT_POS_QTY", qty="3", side=NS(value="short")),  # positive qty, short side
+        NS(symbol="SHORT_NEG_QTY", qty="-4", side="short"),           # negative qty, short side
+        NS(symbol="LONG", qty="2", side=NS(value="long")),
+        NS(symbol="LONG_STR", qty="5", side="long")])
+    assert b.positions() == {"SHORT_POS_QTY": -3.0, "SHORT_NEG_QTY": -4.0, "LONG": 2.0, "LONG_STR": 5.0}
+
+
+def test_order_by_client_id_found_and_missing():
+    from types import SimpleNamespace as NS
+    b = AlpacaBroker.__new__(AlpacaBroker)
+    o = NS(id="abc-1", status=NS(value="filled"), filled_qty="3", filled_avg_price="-2.45",
+           order_class=NS(value="mleg"))
+    b._trading = NS(get_order_by_client_id=lambda cid: o)
+    assert b.order_by_client_id("as-x") == ("abc-1", OrderState("filled", 3, 2.45))
+
+    def missing(cid):
+        raise _api_error(404)
+    b._trading = NS(get_order_by_client_id=missing)
+    assert b.order_by_client_id("as-x") is None
+
+    def boom(cid):
+        raise _api_error(500)
+    b._trading = NS(get_order_by_client_id=boom)
+    with pytest.raises(Exception):
+        b.order_by_client_id("as-x")
+
+
+def test_fake_order_by_client_id():
+    b = FakeBroker()
+    assert b.order_by_client_id("c") is None
+    oid = b.submit_mleg([Leg("X", "sell")], 2, 1.0, "c")
+    assert b.order_by_client_id("c") == (oid, OrderState("filled", 2, 1.0))
