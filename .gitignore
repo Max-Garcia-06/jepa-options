@@ -18,3 +18,4 @@ outputs/
 *.pt
 *.log
 *.egg-info/
+data/live/
