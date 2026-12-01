@@ -60,6 +60,10 @@ def main(argv=None) -> None:
         (REPO_ROOT / "outputs" / "fwd").mkdir(parents=True, exist_ok=True)
         PLIST.parent.mkdir(parents=True, exist_ok=True)
         PLIST.write_text(render_plist(uv, REPO_ROOT))
+        try:  # reinstall: drop any loaded copy first; failure just means it was not loaded
+            subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], check=False)
+        except Exception:
+            pass
         subprocess.run(["launchctl", "bootstrap", domain, str(PLIST)], check=True)
         print(f"installed {PLIST}")
     elif args.uninstall:
